@@ -27,6 +27,9 @@ typedef enum {
     TOOL_LINE,
     TOOL_ARROW,
     TOOL_TEXT,
+    TOOL_RECT_FILL,
+    TOOL_HIGHLIGHT,
+    TOOL_BLUR,
     TOOL_COUNT
 } Tool;
 
@@ -34,7 +37,10 @@ typedef enum {
     SHAPE_RECT,
     SHAPE_LINE,
     SHAPE_ARROW,
-    SHAPE_TEXT
+    SHAPE_TEXT,
+    SHAPE_RECT_FILL,
+    SHAPE_HIGHLIGHT,
+    SHAPE_BLUR
 } ShapeType;
 
 typedef struct {
@@ -61,6 +67,14 @@ typedef struct {
 } ShapeStore;
 
 typedef struct App App;
+
+/* Origen de la captura para las anotaciones que muestrean la imagen
+ * (por ejemplo el desenfoque): píxel = (coordenada local + offset) * escala. */
+typedef struct {
+    cairo_surface_t *surface;
+    double scale_x, scale_y;
+    double off_x, off_y;
+} ShapeSource;
 
 typedef struct {
     App *app;
@@ -200,7 +214,8 @@ void shapes_add(ShapeStore *s, const Shape *shape);
 bool shapes_undo(ShapeStore *s);
 bool shapes_redo(ShapeStore *s);
 bool shapes_delete_last(ShapeStore *s);
-void shape_render(cairo_t *cr, const Shape *s, double ox, double oy, double alpha);
+void shape_render(cairo_t *cr, const Shape *s, double ox, double oy, double alpha,
+                  const ShapeSource *src);
 
 /* render.c */
 void render_overlay(App *app);

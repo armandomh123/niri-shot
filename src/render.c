@@ -90,6 +90,9 @@ const char *tool_name(Tool t) {
     case TOOL_LINE: return "Line";
     case TOOL_ARROW: return "Arrow";
     case TOOL_TEXT: return "Text";
+    case TOOL_RECT_FILL: return "Filled rectangle";
+    case TOOL_HIGHLIGHT: return "Highlighter";
+    case TOOL_BLUR: return "Blur / redact";
     default: return "";
     }
 }
@@ -153,6 +156,31 @@ static void draw_tool_icon(cairo_t *cr, Tool tool, double cx, double cy,
         cairo_line_to(cr, cx, cy + h - 1);
         cairo_stroke(cr);
         break;
+    case TOOL_RECT_FILL:
+        cairo_rectangle(cr, cx - h + 1, cy - h + 1, size - 2, size - 2);
+        cairo_fill(cr);
+        break;
+    case TOOL_HIGHLIGHT: {
+        double band = h * 0.55;
+        cairo_rectangle(cr, cx - h, cy + h - band, size, band);
+        cairo_fill(cr);
+        cairo_move_to(cr, cx - h + 2, cy + h - band);
+        cairo_line_to(cr, cx + h - 3, cy - h + 3);
+        cairo_stroke(cr);
+        break;
+    }
+    case TOOL_BLUR: {
+        double cell = size / 3.0;
+        for (int gy = 0; gy < 3; gy++)
+            for (int gx = 0; gx < 3; gx++) {
+                if ((gx + gy) % 2)
+                    continue;
+                cairo_rectangle(cr, cx - h + gx * cell + 0.5,
+                                cy - h + gy * cell + 0.5, cell - 1, cell - 1);
+            }
+        cairo_fill(cr);
+        break;
+    }
     default:
         break;
     }
@@ -509,11 +537,15 @@ static void draw_hints(App *app, cairo_t *cr) {
     if (app->editing_text)
         hint = "Type the text  ·  Enter confirm  ·  Esc cancel  ·  Backspace delete  ·  [ ] size";
     else if (!app->has_selection)
-        hint = "Drag to select an area  ·  1-5 tool  ·  C color  ·  ? help  ·  Esc exit";
+        hint = "Drag to select an area  ·  1-8 tool  ·  C color  ·  ? help  ·  Esc exit";
     else if (app->tool == TOOL_SELECT)
         hint = "Move the area from inside  ·  edges/corners to resize  ·  Enter save  ·  Ctrl+C copy";
     else if (app->tool == TOOL_TEXT)
         hint = "Click inside the area to type  ·  C color  ·  [ ] size  ·  Enter save";
+    else if (app->tool == TOOL_BLUR)
+        hint = "Drag over what you want to hide  ·  Ctrl+Z undo  ·  Enter save";
+    else if (app->tool == TOOL_HIGHLIGHT)
+        hint = "Drag to highlight  ·  C color  ·  Ctrl+Z undo  ·  Enter save";
     else
         hint = "Draw inside the area  ·  C changes color  ·  [ ] width  ·  Ctrl+Z undo  ·  Enter save";
     set_font(cr, 11.5, false);
@@ -582,6 +614,9 @@ static const HelpEntry HELP_ENTRIES[] = {
     {0, NULL, "3 / L", "Line"},
     {0, NULL, "4 / A", "Arrow"},
     {0, NULL, "5 / T", "Text"},
+    {0, NULL, "6 / F", "Filled rectangle"},
+    {0, NULL, "7 / H", "Highlighter"},
+    {0, NULL, "8 / B", "Blur / redact"},
     {0, NULL, "Tab / Shift+Tab", "Switch tool"},
 
     {0, "Selection", "Drag", "Create area"},
@@ -709,10 +744,15 @@ static void draw_scene(App *app, cairo_t *cr) {
         cairo_save(cr);
         cairo_rectangle(cr, s.x, s.y, s.w, s.h);
         cairo_clip(cr);
+        ShapeSource src = {
+            .surface = o->shot,
+            .scale_x = o->shot_width > 0 ? (double)o->shot_width / o->width : 1,
+            .scale_y = o->shot_height > 0 ? (double)o->shot_height / o->height : 1,
+        };
         for (int i = 0; i < app->shapes.count; i++)
-            shape_render(cr, &app->shapes.items[i], 0, 0, 1.0);
+            shape_render(cr, &app->shapes.items[i], 0, 0, 1.0, &src);
         if (app->drawing_shape)
-            shape_render(cr, &app->preview_shape, s.x, s.y, 0.9);
+            shape_render(cr, &app->preview_shape, s.x, s.y, 0.9, &src);
         if (app->editing_text)
             draw_text_editor(app, cr);
         cairo_restore(cr);

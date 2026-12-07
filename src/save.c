@@ -177,8 +177,15 @@ bool save_capture(App *app, bool copy_clipboard, bool notify, char **path_out) {
     cairo_rectangle(cr, 0, 0, pw, ph);
     cairo_clip(cr);
     cairo_scale(cr, (double)pw / sel.w, (double)ph / sel.h);
+    ShapeSource src = {
+        .surface = o->shot,
+        .scale_x = (double)pw / sel.w,
+        .scale_y = (double)ph / sel.h,
+        .off_x = px0,
+        .off_y = py0,
+    };
     for (int i = 0; i < app->shapes.count; i++)
-        shape_render(cr, &app->shapes.items[i], -sel.x, -sel.y, 1.0);
+        shape_render(cr, &app->shapes.items[i], -sel.x, -sel.y, 1.0, &src);
     cairo_restore(cr);
     cairo_destroy(cr);
 

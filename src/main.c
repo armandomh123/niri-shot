@@ -412,6 +412,12 @@ static void start_shape(App *app, double x, double y) {
         type = SHAPE_LINE;
     else if (app->tool == TOOL_ARROW)
         type = SHAPE_ARROW;
+    else if (app->tool == TOOL_RECT_FILL)
+        type = SHAPE_RECT_FILL;
+    else if (app->tool == TOOL_HIGHLIGHT)
+        type = SHAPE_HIGHLIGHT;
+    else if (app->tool == TOOL_BLUR)
+        type = SHAPE_BLUR;
     app->preview_shape = (Shape){
         .type = type,
         .x0 = lx,
@@ -518,7 +524,9 @@ static void pointer_release(App *app) {
     } else if (app->drag == DRAG_SHAPE) {
         Shape *s = &app->preview_shape;
         bool ok;
-        if (s->type == SHAPE_RECT)
+        bool is_rect = s->type == SHAPE_RECT || s->type == SHAPE_RECT_FILL ||
+                       s->type == SHAPE_HIGHLIGHT || s->type == SHAPE_BLUR;
+        if (is_rect)
             ok = fabs(s->x1 - s->x0) >= 3 && fabs(s->y1 - s->y0) >= 3;
         else
             ok = hypot(s->x1 - s->x0, s->y1 - s->y0) >= 4;
@@ -624,7 +632,10 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
         bool shift = app->xkb_state &&
                      xkb_state_mod_name_is_active(app->xkb_state, XKB_MOD_NAME_SHIFT,
                                                  XKB_STATE_MODS_EFFECTIVE);
-        if (shift && app->preview_shape.type == SHAPE_RECT) {
+        if (shift && (app->preview_shape.type == SHAPE_RECT ||
+                      app->preview_shape.type == SHAPE_RECT_FILL ||
+                      app->preview_shape.type == SHAPE_HIGHLIGHT ||
+                      app->preview_shape.type == SHAPE_BLUR)) {
             double dx = lx - app->preview_shape.x0;
             double dy = ly - app->preview_shape.y0;
             double m = fmax(fabs(dx), fabs(dy));
@@ -963,6 +974,15 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
     case XKB_KEY_t:
         app->tool = TOOL_TEXT;
         break;
+    case XKB_KEY_f:
+        app->tool = TOOL_RECT_FILL;
+        break;
+    case XKB_KEY_h:
+        app->tool = TOOL_HIGHLIGHT;
+        break;
+    case XKB_KEY_b:
+        app->tool = TOOL_BLUR;
+        break;
     case XKB_KEY_e:
         shapes_delete_last(&app->shapes);
         break;
@@ -988,6 +1008,15 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
         break;
     case XKB_KEY_5:
         app->tool = TOOL_TEXT;
+        break;
+    case XKB_KEY_6:
+        app->tool = TOOL_RECT_FILL;
+        break;
+    case XKB_KEY_7:
+        app->tool = TOOL_HIGHLIGHT;
+        break;
+    case XKB_KEY_8:
+        app->tool = TOOL_BLUR;
         break;
     case XKB_KEY_BackSpace:
     case XKB_KEY_Delete:
@@ -1226,6 +1255,16 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer_surf
         Shape text = {.type = SHAPE_TEXT, .x0 = sx + 30, .y0 = sy + sh * 0.42,
                       .color = palette_color(5), .font_size = 22,
                       .text = "Niri Shot"};
+        Shape fill = {.type = SHAPE_RECT_FILL, .x0 = sx + sw * 0.55,
+                      .y0 = sy + sh - 70, .x1 = sx + sw - 30, .y1 = sy + sh - 40,
+                      .color = palette_color(1), .width = 2.0};
+        Shape high = {.type = SHAPE_HIGHLIGHT, .x0 = sx + 24,
+                      .y0 = sy + sh * 0.64, .x1 = sx + sw * 0.62,
+                      .y1 = sy + sh * 0.72, .color = palette_color(2),
+                      .width = 2.0};
+        Shape blur = {.type = SHAPE_BLUR, .x0 = sx + sw * 0.62,
+                      .y0 = sy + 30, .x1 = sx + sw - 30, .y1 = sy + 80,
+                      .color = palette_color(5), .width = 2.0};
         shapes_begin_action(&app->shapes);
         shapes_add(&app->shapes, &rect);
         shapes_begin_action(&app->shapes);
@@ -1234,6 +1273,12 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer_surf
         shapes_add(&app->shapes, &arrow);
         shapes_begin_action(&app->shapes);
         shapes_add(&app->shapes, &text);
+        shapes_begin_action(&app->shapes);
+        shapes_add(&app->shapes, &fill);
+        shapes_begin_action(&app->shapes);
+        shapes_add(&app->shapes, &high);
+        shapes_begin_action(&app->shapes);
+        shapes_add(&app->shapes, &blur);
         shapes_undo(&app->shapes);
         shapes_redo(&app->shapes);
     }

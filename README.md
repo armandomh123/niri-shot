@@ -17,6 +17,9 @@ Niri's overview**, capturing what is on screen at that moment.
 | `3` `L` | Line |
 | `4` `A` | Arrow |
 | `5` `T` | Text |
+| `6` `F` | Filled rectangle |
+| `7` `H` | Highlighter |
+| `8` `B` | Blur / redact |
 | `Tab` / Shift+Tab | Switch tool |
 | `C` / Shift+C | Next / previous color |
 | Wheel, `[` `]` | Line width / text size |
