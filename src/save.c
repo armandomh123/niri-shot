@@ -147,7 +147,7 @@ bool save_capture(App *app, bool copy_clipboard, bool notify, char **path_out) {
     if (sel.w < 1 || sel.h < 1)
         return false;
     if (app->verbose)
-        fprintf(stderr, "niri-shot: selección %.1f,%.1f %.1f×%.1f\n", sel.x, sel.y,
+        fprintf(stderr, "niri-shot: selection %.1f,%.1f %.1f×%.1f\n", sel.x, sel.y,
                 sel.w, sel.h);
 
     double fx = (double)o->shot_width / o->width;
@@ -221,7 +221,7 @@ bool save_capture(App *app, bool copy_clipboard, bool notify, char **path_out) {
     if (path_out)
         *path_out = strdup(path);
     if (app->verbose)
-        fprintf(stderr, "niri-shot: guardado en %s (portapapeles: %s)\n", path,
-                copied ? "sí" : "no");
+        fprintf(stderr, "niri-shot: saved to %s (clipboard: %s)\n", path,
+                copied ? "yes" : "no");
     return true;
 }

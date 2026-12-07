@@ -85,11 +85,11 @@ static RectD pill_at(cairo_t *cr, double x, double y, const char *text,
 
 const char *tool_name(Tool t) {
     switch (t) {
-    case TOOL_SELECT: return "Mover";
-    case TOOL_RECT: return "Rectángulo";
-    case TOOL_LINE: return "Línea";
-    case TOOL_ARROW: return "Flecha";
-    case TOOL_TEXT: return "Texto";
+    case TOOL_SELECT: return "Move";
+    case TOOL_RECT: return "Rectangle";
+    case TOOL_LINE: return "Line";
+    case TOOL_ARROW: return "Arrow";
+    case TOOL_TEXT: return "Text";
     default: return "";
     }
 }
@@ -507,15 +507,15 @@ static void draw_selection_chrome(App *app, cairo_t *cr) {
 static void draw_hints(App *app, cairo_t *cr) {
     const char *hint;
     if (app->editing_text)
-        hint = "Escribe el texto  ·  Enter confirmar  ·  Esc cancelar  ·  Retroceso borrar  ·  [ ] tamaño";
+        hint = "Type the text  ·  Enter confirm  ·  Esc cancel  ·  Backspace delete  ·  [ ] size";
     else if (!app->has_selection)
-        hint = "Arrastra para seleccionar un área  ·  1-5 herramienta  ·  C color  ·  Esc salir";
+        hint = "Drag to select an area  ·  1-5 tool  ·  C color  ·  ? help  ·  Esc exit";
     else if (app->tool == TOOL_SELECT)
-        hint = "Mueve el área desde dentro  ·  bordes/esquinas para redimensionar  ·  Enter guardar  ·  Ctrl+C copiar";
+        hint = "Move the area from inside  ·  edges/corners to resize  ·  Enter save  ·  Ctrl+C copy";
     else if (app->tool == TOOL_TEXT)
-        hint = "Haz clic dentro del área para escribir  ·  C color  ·  [ ] tamaño  ·  Enter guardar";
+        hint = "Click inside the area to type  ·  C color  ·  [ ] size  ·  Enter save";
     else
-        hint = "Dibuja dentro del área  ·  C cambia color  ·  [ ] grosor  ·  Ctrl+Z deshacer  ·  Enter guardar";
+        hint = "Draw inside the area  ·  C changes color  ·  [ ] width  ·  Ctrl+Z undo  ·  Enter save";
     set_font(cr, 11.5, false);
     cairo_text_extents_t ext;
     cairo_text_extents(cr, hint, &ext);
@@ -548,7 +548,7 @@ static void draw_text_editor(App *app, cairo_t *cr) {
     if (app->text_len == 0) {
         cairo_set_source_rgba(cr, 1, 1, 1, 0.55);
         cairo_move_to(cr, x, y);
-        cairo_show_text(cr, "Escribe…");
+        cairo_show_text(cr, "Type…");
     } else {
         cairo_move_to(cr, x + 1, y + 1);
         cairo_set_source_rgba(cr, 0, 0, 0, 0.65);
@@ -563,6 +563,132 @@ static void draw_text_editor(App *app, cairo_t *cr) {
     cairo_move_to(cr, x + advance + 1, y - fe.ascent);
     cairo_line_to(cr, x + advance + 1, y + fe.descent);
     cairo_stroke(cr);
+}
+
+/* ------------------------------------------------------------------ */
+/* Ayuda de atajos                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int col;
+    const char *section; /* solo en la primera entrada de cada sección */
+    const char *key;
+    const char *desc;
+} HelpEntry;
+
+static const HelpEntry HELP_ENTRIES[] = {
+    {0, "Tools", "1 / V", "Move / select area"},
+    {0, NULL, "2 / R", "Rectangle"},
+    {0, NULL, "3 / L", "Line"},
+    {0, NULL, "4 / A", "Arrow"},
+    {0, NULL, "5 / T", "Text"},
+    {0, NULL, "Tab / Shift+Tab", "Switch tool"},
+
+    {0, "Selection", "Drag", "Create area"},
+    {0, NULL, "Drag inside", "Move area"},
+    {0, NULL, "Edges / corners", "Resize area"},
+    {0, NULL, "Arrows / Shift+Arrows", "Move 1 px / 10 px"},
+    {0, NULL, "Ctrl+A", "Select whole screen"},
+
+    {1, "Annotations", "C / Shift+C", "Next / previous color"},
+    {1, NULL, "Wheel / [ ]", "Width or text size"},
+    {1, NULL, "Ctrl+Z", "Undo"},
+    {1, NULL, "Ctrl+Shift+Z / Ctrl+Y", "Redo"},
+    {1, NULL, "Backspace / Delete / E", "Delete last annotation"},
+
+    {1, "Actions", "Enter / Ctrl+C", "Save and copy"},
+    {1, NULL, "Ctrl+S", "Save without copying"},
+    {1, NULL, "Esc / Right click", "Cancel or exit"},
+    {1, NULL, "? / F1", "Show or hide this help"},
+
+    {1, "Text", "Enter", "Confirm text"},
+    {1, NULL, "Esc", "Cancel text"},
+    {1, NULL, "Backspace", "Delete last character"},
+    {1, NULL, "[ ]", "Font size"},
+};
+
+#define HELP_ROW_H 21.0
+#define HELP_SECTION_H 28.0
+#define HELP_KEY_W 158.0
+
+static double help_column_height(int col) {
+    double h = 0;
+    for (size_t i = 0; i < sizeof HELP_ENTRIES / sizeof HELP_ENTRIES[0]; i++) {
+        if (HELP_ENTRIES[i].col != col)
+            continue;
+        if (HELP_ENTRIES[i].section)
+            h += HELP_SECTION_H;
+        h += HELP_ROW_H;
+    }
+    return h;
+}
+
+static void help_column(cairo_t *cr, int col, double x, double y) {
+    double yy = y;
+    for (size_t i = 0; i < sizeof HELP_ENTRIES / sizeof HELP_ENTRIES[0]; i++) {
+        const HelpEntry *e = &HELP_ENTRIES[i];
+        if (e->col != col)
+            continue;
+        if (e->section) {
+            set_font(cr, 10.5, true);
+            set_argb(cr, MUTED_COLOR, 1);
+            cairo_move_to(cr, x, yy + 12);
+            cairo_show_text(cr, e->section);
+            yy += HELP_SECTION_H;
+        }
+        cairo_text_extents_t ext;
+        set_font(cr, 12, true);
+        cairo_text_extents(cr, e->key, &ext);
+        set_argb(cr, ACCENT, 1);
+        cairo_move_to(cr, x + HELP_KEY_W - ext.width - ext.x_bearing, yy + 13);
+        cairo_show_text(cr, e->key);
+
+        set_font(cr, 12, false);
+        set_argb(cr, TEXT_COLOR, 1);
+        cairo_move_to(cr, x + HELP_KEY_W + 12, yy + 13);
+        cairo_show_text(cr, e->desc);
+        yy += HELP_ROW_H;
+    }
+}
+
+static void draw_help(App *app, cairo_t *cr) {
+    double w = app->overlay.width, h = app->overlay.height;
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.66);
+    cairo_paint(cr);
+
+    const double pad = 24, gap = 36, title_h = 42;
+    double panel_w = fmin(720, w - 32);
+    double col_w = (panel_w - pad * 2 - gap) / 2;
+    double content_h = fmax(help_column_height(0), help_column_height(1));
+    double panel_h = title_h + content_h + pad * 2;
+    if (panel_h > h - 24)
+        panel_h = h - 24;
+    double px = (w - panel_w) / 2, py = (h - panel_h) / 2;
+
+    rounded_rect(cr, px, py, panel_w, panel_h, 16);
+    cairo_set_source_rgba(cr, 0.055, 0.055, 0.065, 0.97);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.14);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+
+    set_font(cr, 16, true);
+    set_argb(cr, TEXT_COLOR, 1);
+    cairo_move_to(cr, px + pad, py + pad + 14);
+    cairo_show_text(cr, "Keyboard shortcuts");
+
+    const char *close = "? or Esc to close";
+    cairo_text_extents_t ce;
+    set_font(cr, 11, false);
+    cairo_text_extents(cr, close, &ce);
+    set_argb(cr, MUTED_COLOR, 1);
+    cairo_move_to(cr, px + panel_w - pad - ce.width - ce.x_bearing,
+                  py + pad + 13);
+    cairo_show_text(cr, close);
+
+    double top = py + pad + title_h;
+    help_column(cr, 0, px + pad, top);
+    help_column(cr, 1, px + pad + col_w + gap, top);
 }
 
 static void draw_scene(App *app, cairo_t *cr) {
@@ -596,11 +722,13 @@ static void draw_scene(App *app, cairo_t *cr) {
         cairo_set_source_rgba(cr, 1, 1, 1, 0.55);
         set_font(cr, 15, false);
         text_center(cr, o->width / 2, o->height / 2,
-                    "Arrastra para seleccionar el área que quieres capturar");
+                    "Drag to select the area you want to capture");
     }
 
     draw_toolbar(app, cr);
     draw_hints(app, cr);
+    if (app->show_help)
+        draw_help(app, cr);
 
     if (app->smoke_test) {
         cairo_set_source_rgb(cr, 1, 0, 1);

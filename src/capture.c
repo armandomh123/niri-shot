@@ -80,7 +80,7 @@ static uint32_t convert_pixel(uint32_t pixel, uint32_t format) {
 bool capture_output(App *app, OutputInfo *out, cairo_surface_t **result) {
     *result = NULL;
     if (!app->screencopy) {
-        fprintf(stderr, "niri-shot: el compositor no ofrece wlr-screencopy\n");
+        fprintf(stderr, "niri-shot: the compositor does not offer wlr-screencopy\n");
         return false;
     }
 
@@ -92,7 +92,7 @@ bool capture_output(App *app, OutputInfo *out, cairo_surface_t **result) {
     cap.frame = zwlr_screencopy_manager_v1_capture_output(app->screencopy, 0,
                                                           out->wl_output);
     if (!cap.frame) {
-        fprintf(stderr, "niri-shot: no se pudo crear el frame de captura\n");
+        fprintf(stderr, "niri-shot: could not create the capture frame\n");
         return false;
     }
     zwlr_screencopy_frame_v1_add_listener(cap.frame, &frame_listener, &cap);
@@ -105,7 +105,7 @@ bool capture_output(App *app, OutputInfo *out, cairo_surface_t **result) {
         if (!cap.have_buffer && cap.stride > 0 && cap.width > 0 && cap.height > 0) {
             if (!shm_buffer_init(app, &cap.buffer, (int)cap.width, (int)cap.height,
                                  (int)cap.stride, cap.format, false)) {
-                fprintf(stderr, "niri-shot: no se pudo crear el buffer de captura\n");
+                fprintf(stderr, "niri-shot: could not create the capture buffer\n");
                 cap.failed = true;
                 break;
             }
@@ -136,7 +136,7 @@ bool capture_output(App *app, OutputInfo *out, cairo_surface_t **result) {
             *result = surface;
         }
     } else {
-        fprintf(stderr, "niri-shot: la captura de pantalla falló\n");
+        fprintf(stderr, "niri-shot: screenshot capture failed\n");
     }
 
     if (cap.have_buffer)

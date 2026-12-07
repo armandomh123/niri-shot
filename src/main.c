@@ -450,6 +450,11 @@ static void pointer_press(App *app, double x, double y) {
         text_edit_commit(app);
     if (app->drag != DRAG_NONE)
         return;
+    if (app->show_help) {
+        app->show_help = false;
+        request_redraw(app);
+        return;
+    }
     if (toolbar_click(app, x, y))
         return;
     if (!app->has_selection) {
@@ -642,7 +647,10 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
 
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         if (button == BTN_RIGHT) {
-            if (app->editing_text)
+            if (app->show_help) {
+                app->show_help = false;
+                request_redraw(app);
+            } else if (app->editing_text)
                 text_edit_cancel(app);
             else if (app->drag != DRAG_NONE || app->drawing_shape)
                 cancel_drag(app);
@@ -880,6 +888,15 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
     if (app->drag != DRAG_NONE && sym != XKB_KEY_Escape)
         return;
 
+    if (app->show_help) {
+        if (sym == XKB_KEY_Escape || sym == XKB_KEY_question ||
+            sym == XKB_KEY_F1) {
+            app->show_help = false;
+            request_redraw(app);
+        }
+        return;
+    }
+
     bool handled = true;
     switch (sym) {
     case XKB_KEY_Escape:
@@ -952,6 +969,10 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
     case XKB_KEY_Tab:
         app->tool = (Tool)(((int)app->tool + (shift ? -1 : 1) + TOOL_COUNT) %
                            TOOL_COUNT);
+        break;
+    case XKB_KEY_question:
+    case XKB_KEY_F1:
+        app->show_help = true;
         break;
     case XKB_KEY_1:
         app->tool = TOOL_SELECT;
@@ -1065,7 +1086,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
         app->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE);
     bool shift = xkb_state_mod_name_is_active(
         app->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE);
-    log_msg(app, "tecla sym=0x%x ctrl=%d shift=%d", (unsigned)sym, ctrl, shift);
+    log_msg(app, "key sym=0x%x ctrl=%d shift=%d", (unsigned)sym, ctrl, shift);
     handle_key(app, sym, ctrl, shift);
 }
 
@@ -1184,7 +1205,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer_surf
     }
 
     o->configured = true;
-    log_msg(app, "layer configurada: %ux%u (escala %d)", width, height,
+    log_msg(app, "layer configured: %ux%u (scale %d)", width, height,
             o->buffer_scale);
 
     if (app->smoke_test && !app->has_selection) {
@@ -1366,18 +1387,18 @@ static long elapsed_ms(const struct timespec *start) {
 }
 
 static void usage(const char *argv0) {
-    printf("niri-shot - captura de pantalla nativa para Niri\n\n"
-           "Uso: %s [opciones]\n\n"
-           "Opciones:\n"
-           "  --output NOMBRE        Capturar ese output (por defecto, el enfocado)\n"
-           "  --output-dir DIR       Directorio donde guardar las capturas\n"
-           "  --no-copy              No copiar al portapapeles\n"
-           "  --no-notify            No mostrar notificación al guardar\n"
-           "  --capture-test ARCHIVO  Capturar el output completo a ARCHIVO y salir\n"
-           "  --smoke-test           Abrir el overlay, dibujar de ejemplo y salir\n"
-           "  --verbose              Mensajes de depuración\n"
-           "  -h, --help             Esta ayuda\n"
-           "  -V, --version          Versión\n",
+    printf("niri-shot - native screenshot tool for Niri\n\n"
+           "Usage: %s [options]\n\n"
+           "Options:\n"
+           "  --output NAME          Capture that output (focused one by default)\n"
+           "  --output-dir DIR       Directory to save screenshots\n"
+           "  --no-copy              Do not copy to the clipboard\n"
+           "  --no-notify            Do not show a notification when saving\n"
+           "  --capture-test FILE    Capture the whole output to FILE and exit\n"
+           "  --smoke-test           Open the overlay, draw a sample and exit\n"
+           "  --verbose              Debug messages\n"
+           "  -h, --help             Show this help\n"
+           "  -V, --version          Version\n",
            argv0);
 }
 
@@ -1420,7 +1441,7 @@ int main(int argc, char **argv) {
             printf("niri-shot 2.0\n");
             return 0;
         } else {
-            fprintf(stderr, "niri-shot: opción desconocida: %s\n", argv[i]);
+            fprintf(stderr, "niri-shot: unknown option: %s\n", argv[i]);
             usage(argv[0]);
             return 2;
         }
@@ -1434,13 +1455,13 @@ int main(int argc, char **argv) {
     install_signals();
 
     if (!acquire_lock(app)) {
-        fprintf(stderr, "niri-shot: ya hay otra instancia en ejecución\n");
+        fprintf(stderr, "niri-shot: another instance is already running\n");
         return 0;
     }
 
     app->display = wl_display_connect(NULL);
     if (!app->display) {
-        fprintf(stderr, "niri-shot: no se pudo conectar a Wayland\n");
+        fprintf(stderr, "niri-shot: could not connect to Wayland\n");
         cleanup(app);
         return 1;
     }
@@ -1470,19 +1491,19 @@ int main(int argc, char **argv) {
     if (!app->compositor || !app->shm || !app->layer_shell || !app->screencopy ||
         !app->seat) {
         fprintf(stderr,
-                "niri-shot: faltan globals de Wayland (compositor, shm, seat, "
-                "layer-shell o screencopy)\n");
+                "niri-shot: missing Wayland globals (compositor, shm, seat, "
+                "layer-shell or screencopy)\n");
         cleanup(app);
         return 1;
     }
 
     app->output = choose_output(app);
     if (!app->output) {
-        fprintf(stderr, "niri-shot: no hay ningún output disponible\n");
+        fprintf(stderr, "niri-shot: no output available\n");
         cleanup(app);
         return 1;
     }
-    log_msg(app, "output: %s (%dx%d escala %d)", app->output->name,
+    log_msg(app, "output: %s (%dx%d scale %d)", app->output->name,
             app->output->mode_w, app->output->mode_h, app->output->scale);
 
     app->cursor_theme = wl_cursor_theme_load(
@@ -1494,7 +1515,7 @@ int main(int argc, char **argv) {
     }
     app->overlay.shot_width = cairo_image_surface_get_width(app->overlay.shot);
     app->overlay.shot_height = cairo_image_surface_get_height(app->overlay.shot);
-    log_msg(app, "captura: %dx%d", app->overlay.shot_width,
+    log_msg(app, "screenshot: %dx%d", app->overlay.shot_width,
             app->overlay.shot_height);
 
     if (app->capture_test) {
@@ -1502,7 +1523,7 @@ int main(int argc, char **argv) {
                                                       app->capture_test_path);
         int rc = st == CAIRO_STATUS_SUCCESS ? 0 : 1;
         if (rc)
-            fprintf(stderr, "niri-shot: no se pudo escribir %s\n",
+            fprintf(stderr, "niri-shot: could not write %s\n",
                     app->capture_test_path);
         cleanup(app);
         return rc;
@@ -1514,7 +1535,7 @@ int main(int argc, char **argv) {
         app->layer_shell, o->surface, app->output->wl_output,
         ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "niri-shot");
     if (!o->surface || !o->layer_surface) {
-        fprintf(stderr, "niri-shot: no se pudo crear la superficie overlay\n");
+        fprintf(stderr, "niri-shot: could not create the overlay surface\n");
         cleanup(app);
         return 1;
     }
@@ -1556,7 +1577,7 @@ int main(int argc, char **argv) {
         if (o->configured && save_capture(app, false, false, &path))
             printf("SMOKE: %s\n", path);
         else
-            fprintf(stderr, "SMOKE: no se pudo guardar la captura\n");
+            fprintf(stderr, "SMOKE: could not save the screenshot\n");
         free(path);
     }
 

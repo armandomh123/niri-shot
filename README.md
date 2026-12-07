@@ -29,6 +29,7 @@ Niri's overview**, capturing what is on screen at that moment.
 | `Ctrl+S` | Save without copying |
 | `Esc` | Cancel the drag / the text / exit |
 | Right click | Cancel the drag / the text / exit |
+| `?` / `F1` | Show or hide all keyboard shortcuts |
 
 While typing text: `Enter` confirms, `Esc` cancels, `Backspace` deletes the last
 character and `[` `]` change the font size.

@@ -165,6 +165,7 @@ struct App {
 
     ShapeStore shapes;
 
+    bool show_help;
     bool dirty;
     bool pending_frame;
     bool running;
