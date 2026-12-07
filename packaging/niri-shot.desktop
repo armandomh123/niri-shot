@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Niri Shot
+GenericName=Screenshot tool
+Comment=Captura de pantalla nativa para Niri (área móvil, anotaciones, deshacer/rehacer)
+Exec=niri-shot
+Icon=accessories-screenshot
+Terminal=false
+Categories=Utility;Graphics;
+Keywords=screenshot;capture;niri;wayland;shot;

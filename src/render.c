@@ -1,0 +1,645 @@
+#include "app.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ACCENT 0xff7fc8ffu
+#define WHITE 0xffffffffu
+#define TEXT_COLOR 0xffe9e9eeu
+#define MUTED_COLOR 0x99a0a0a8u
+
+static const uint32_t PALETTE[NS_PALETTE_COUNT] = {
+    0xffff5f5fu,
+    0xffffb454u,
+    0xffffd75fu,
+    0xff5fd68au,
+    0xff5fb8ffu,
+    0xffffffffu,
+};
+
+uint32_t palette_color(int index) {
+    if (index < 0)
+        index = 0;
+    return PALETTE[index % NS_PALETTE_COUNT];
+}
+
+static double clampd(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void set_argb(cairo_t *cr, uint32_t color, double alpha) {
+    double a = ((color >> 24) & 0xff) / 255.0 * alpha;
+    cairo_set_source_rgba(cr, ((color >> 16) & 0xff) / 255.0,
+                         ((color >> 8) & 0xff) / 255.0,
+                         (color & 0xff) / 255.0, a);
+}
+
+static void rounded_rect(cairo_t *cr, double x, double y, double w, double h,
+                         double radius) {
+    double r = fmin(radius, fmin(w, h) / 2.0);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -M_PI / 2, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, M_PI / 2);
+    cairo_arc(cr, x + r, y + h - r, r, M_PI / 2, M_PI);
+    cairo_arc(cr, x + r, y + r, r, M_PI, 3 * M_PI / 2);
+    cairo_close_path(cr);
+}
+
+static void set_font(cairo_t *cr, double size, bool bold) {
+    cairo_select_font_face(cr, "Cantarell", CAIRO_FONT_SLANT_NORMAL,
+                           bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, size);
+}
+
+static void text_center(cairo_t *cr, double cx, double cy, const char *text) {
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, text, &ext);
+    cairo_move_to(cr, cx - ext.width / 2 - ext.x_bearing,
+                  cy - ext.y_bearing - ext.height / 2);
+    cairo_show_text(cr, text);
+}
+
+static RectD pill_at(cairo_t *cr, double x, double y, const char *text,
+                     double pad_x, double pad_y, uint32_t bg, uint32_t border,
+                     uint32_t fg, double font_size, bool bold) {
+    set_font(cr, font_size, bold);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, text, &ext);
+    RectD r = {x, y, ext.width + pad_x * 2, ext.height + pad_y * 2};
+    rounded_rect(cr, r.x, r.y, r.w, r.h, r.h / 2);
+    set_argb(cr, bg, 1);
+    cairo_fill_preserve(cr);
+    if ((border >> 24) != 0) {
+        set_argb(cr, border, 1);
+        cairo_set_line_width(cr, 1);
+        cairo_stroke(cr);
+    } else {
+        cairo_new_path(cr);
+    }
+    set_argb(cr, fg, 1);
+    text_center(cr, r.x + r.w / 2, r.y + r.h / 2, text);
+    return r;
+}
+
+const char *tool_name(Tool t) {
+    switch (t) {
+    case TOOL_SELECT: return "Mover";
+    case TOOL_RECT: return "Rectángulo";
+    case TOOL_LINE: return "Línea";
+    case TOOL_ARROW: return "Flecha";
+    case TOOL_TEXT: return "Texto";
+    default: return "";
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Iconos                                                              */
+/* ------------------------------------------------------------------ */
+
+static void arrow_head(cairo_t *cr, double x, double y, double dx, double dy,
+                       double size) {
+    double len = hypot(dx, dy);
+    if (len < 0.001)
+        return;
+    dx /= len;
+    dy /= len;
+    double px = -dy, py = dx;
+    cairo_move_to(cr, x, y);
+    cairo_line_to(cr, x - dx * size + px * size * 0.55,
+                  y - dy * size + py * size * 0.55);
+    cairo_line_to(cr, x - dx * size - px * size * 0.55,
+                  y - dy * size - py * size * 0.55);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+}
+
+static void draw_tool_icon(cairo_t *cr, Tool tool, double cx, double cy,
+                           double size, uint32_t color) {
+    double h = size / 2;
+    set_argb(cr, color, 1);
+    cairo_set_line_width(cr, 1.8);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    switch (tool) {
+    case TOOL_SELECT: {
+        double dash[] = {2.6, 2.4};
+        cairo_set_dash(cr, dash, 2, 0);
+        cairo_rectangle(cr, cx - h + 1, cy - h + 1, size - 2, size - 2);
+        cairo_stroke(cr);
+        cairo_set_dash(cr, NULL, 0, 0);
+        break;
+    }
+    case TOOL_RECT:
+        cairo_rectangle(cr, cx - h + 1, cy - h + 1, size - 2, size - 2);
+        cairo_stroke(cr);
+        break;
+    case TOOL_LINE:
+        cairo_move_to(cr, cx - h, cy + h);
+        cairo_line_to(cr, cx + h, cy - h);
+        cairo_stroke(cr);
+        break;
+    case TOOL_ARROW:
+        cairo_move_to(cr, cx - h, cy + h);
+        cairo_line_to(cr, cx + h - 2, cy - h + 2);
+        cairo_stroke(cr);
+        arrow_head(cr, cx + h - 1, cy - h + 1, 1, -1, 5.5);
+        break;
+    case TOOL_TEXT:
+        cairo_move_to(cr, cx - h + 1, cy - h + 2);
+        cairo_line_to(cr, cx + h - 1, cy - h + 2);
+        cairo_move_to(cr, cx, cy - h + 2);
+        cairo_line_to(cr, cx, cy + h - 1);
+        cairo_stroke(cr);
+        break;
+    default:
+        break;
+    }
+}
+
+static void draw_undo_icon(cairo_t *cr, double cx, double cy, bool redo,
+                           uint32_t color) {
+    const double s = 0.70; /* diseño en una rejilla de 24×24 */
+    cairo_save(cr);
+    cairo_translate(cr, cx - 12 * s, cy - 12 * s);
+    cairo_scale(cr, s, s);
+    if (redo) {
+        cairo_translate(cr, 24, 0);
+        cairo_scale(cr, -1, 1);
+    }
+    set_argb(cr, color, 1);
+    cairo_set_line_width(cr, 2.1);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+
+    /* Punta de la flecha: 9,4 → 4,9 → 9,14 */
+    cairo_move_to(cr, 9, 4);
+    cairo_line_to(cr, 4, 9);
+    cairo_line_to(cr, 9, 14);
+    cairo_stroke(cr);
+
+    /* Gancho: tramo recto, curva de 180° y salida inferior */
+    cairo_move_to(cr, 4, 9);
+    cairo_line_to(cr, 14.5, 9);
+    cairo_arc(cr, 14.5, 14.5, 5.5, -M_PI / 2, M_PI / 2);
+    cairo_line_to(cr, 11, 20);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+static void draw_copy_icon(cairo_t *cr, double cx, double cy, uint32_t color) {
+    set_argb(cr, color, 1);
+    cairo_set_line_width(cr, 1.6);
+    rounded_rect(cr, cx - 7.5, cy - 7.5, 10, 10, 2.2);
+    cairo_stroke(cr);
+    rounded_rect(cr, cx - 2.5, cy - 2.5, 10, 10, 2.2);
+    set_argb(cr, 0xff141416u, 1);
+    cairo_fill_preserve(cr);
+    set_argb(cr, color, 1);
+    cairo_stroke(cr);
+}
+
+static void draw_save_icon(cairo_t *cr, double cx, double cy, uint32_t color) {
+    set_argb(cr, color, 1);
+    cairo_set_line_width(cr, 1.8);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, cx, cy - 8);
+    cairo_line_to(cr, cx, cy + 2.5);
+    cairo_stroke(cr);
+    arrow_head(cr, cx, cy + 5.0, 0, 1, 6.0);
+    cairo_move_to(cr, cx - 7.5, cy + 5.0);
+    cairo_line_to(cr, cx - 7.5, cy + 8.0);
+    cairo_line_to(cr, cx + 7.5, cy + 8.0);
+    cairo_line_to(cr, cx + 7.5, cy + 5.0);
+    cairo_stroke(cr);
+}
+
+/* ------------------------------------------------------------------ */
+/* Barra de herramientas                                               */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    TBI_TOOL,
+    TBI_COLOR,
+    TBI_UNDO,
+    TBI_REDO,
+    TBI_COPY,
+    TBI_SAVE,
+    TBI_SEPARATOR
+} TbKind;
+
+typedef struct {
+    TbKind kind;
+    RectD rect;
+    Tool tool;
+    int color;
+    bool enabled;
+    bool active;
+} TbItem;
+
+typedef struct {
+    TbItem items[32];
+    int count;
+    RectD bar;
+} TbLayout;
+
+static void tb_add(TbLayout *l, TbKind kind, double x, double w, double h) {
+    TbItem *it = &l->items[l->count++];
+    memset(it, 0, sizeof *it);
+    it->kind = kind;
+    it->rect = (RectD){x, 0, w, h};
+    it->enabled = true;
+}
+
+static TbLayout toolbar_layout(const App *app) {
+    TbLayout l;
+    memset(&l, 0, sizeof l);
+    const double h = 46, gap = 6, btn = 34, sw = 22, pad = 9, sep = 1;
+    double x = pad;
+
+    for (int t = TOOL_SELECT + 1; t < TOOL_COUNT; t++) {
+        tb_add(&l, TBI_TOOL, x, btn, h);
+        l.items[l.count - 1].tool = (Tool)t;
+        l.items[l.count - 1].active = app->tool == (Tool)t;
+        x += btn + gap;
+    }
+
+    tb_add(&l, TBI_SEPARATOR, x, sep, h - 18);
+    x += sep + gap * 2;
+
+    for (int i = 0; i < NS_PALETTE_COUNT; i++) {
+        tb_add(&l, TBI_COLOR, x, sw, h);
+        l.items[l.count - 1].color = i;
+        l.items[l.count - 1].active = app->color_index == i;
+        x += sw + gap;
+    }
+
+    tb_add(&l, TBI_SEPARATOR, x, sep, h - 18);
+    x += sep + gap * 2;
+
+    tb_add(&l, TBI_UNDO, x, btn, h);
+    l.items[l.count - 1].enabled = app->shapes.undo_count > 0;
+    x += btn + gap;
+
+    tb_add(&l, TBI_REDO, x, btn, h);
+    l.items[l.count - 1].enabled = app->shapes.redo_count > 0;
+    x += btn + gap;
+
+    tb_add(&l, TBI_SEPARATOR, x, sep, h - 18);
+    x += sep + gap * 2;
+
+    tb_add(&l, TBI_COPY, x, btn, h);
+    x += btn + gap;
+    tb_add(&l, TBI_SAVE, x, btn, h);
+    x += btn;
+
+    double width = x + pad;
+    double left = floor((app->overlay.width - width) / 2.0);
+    if (left < 8)
+        left = 8;
+    double top = 13;
+    l.bar = (RectD){left, top, width, h};
+    for (int i = 0; i < l.count; i++) {
+        l.items[i].rect.x += left;
+        l.items[i].rect.y = top;
+        l.items[i].rect.h = h;
+    }
+    return l;
+}
+
+int toolbar_hit(App *app, double x, double y) {
+    if (!app->overlay.configured)
+        return -1;
+    TbLayout l = toolbar_layout(app);
+    for (int i = 0; i < l.count; i++) {
+        if (l.items[i].kind == TBI_SEPARATOR)
+            continue;
+        RectD r = l.items[i].rect;
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+            return i;
+    }
+    return -1;
+}
+
+bool toolbar_click(App *app, double x, double y) {
+    int index = toolbar_hit(app, x, y);
+    if (index < 0)
+        return false;
+    TbLayout l = toolbar_layout(app);
+    TbItem *it = &l.items[index];
+    switch (it->kind) {
+    case TBI_TOOL:
+        /* Pulsar la herramienta activa la deselecciona y vuelve al estado
+         * por defecto: mover/redimensionar el área de captura. */
+        app->tool = app->tool == it->tool ? TOOL_SELECT : it->tool;
+        app->drawing_shape = false;
+        app->drag = DRAG_NONE;
+        break;
+    case TBI_COLOR:
+        app->color_index = it->color;
+        break;
+    case TBI_UNDO:
+        shapes_undo(&app->shapes);
+        break;
+    case TBI_REDO:
+        shapes_redo(&app->shapes);
+        break;
+    case TBI_COPY:
+        finish_with_export(app, true);
+        return true;
+    case TBI_SAVE:
+        finish_with_export(app, false);
+        return true;
+    default:
+        break;
+    }
+    request_redraw(app);
+    update_cursor(app);
+    return true;
+}
+
+static void draw_toolbar(App *app, cairo_t *cr) {
+    TbLayout l = toolbar_layout(app);
+    rounded_rect(cr, l.bar.x, l.bar.y, l.bar.w, l.bar.h, 13);
+    cairo_set_source_rgba(cr, 0.055, 0.055, 0.065, 0.94);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.13);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+
+    for (int i = 0; i < l.count; i++) {
+        TbItem *it = &l.items[i];
+        RectD r = it->rect;
+        bool hover = app->hover_item == i;
+
+        if (it->kind == TBI_SEPARATOR) {
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.13);
+            cairo_set_line_width(cr, 1);
+            cairo_move_to(cr, r.x + 0.5, r.y + 14);
+            cairo_line_to(cr, r.x + 0.5, r.y + r.h - 14);
+            cairo_stroke(cr);
+            continue;
+        }
+
+        if (it->kind == TBI_COLOR) {
+            double cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+            if (hover) {
+                cairo_arc(cr, cx, cy, 13, 0, 2 * M_PI);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.12);
+                cairo_fill(cr);
+            }
+            cairo_arc(cr, cx, cy, 9, 0, 2 * M_PI);
+            set_argb(cr, PALETTE[it->color], 1);
+            cairo_fill(cr);
+            cairo_arc(cr, cx, cy, 10.5, 0, 2 * M_PI);
+            if (it->active)
+                set_argb(cr, ACCENT, 1);
+            else
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.28);
+            cairo_set_line_width(cr, it->active ? 2.0 : 1.0);
+            cairo_stroke(cr);
+            continue;
+        }
+
+        if (it->active) {
+            rounded_rect(cr, r.x + 3, r.y + 6, r.w - 6, r.h - 12, 8);
+            set_argb(cr, ACCENT, 1);
+            cairo_fill(cr);
+        } else if (hover) {
+            rounded_rect(cr, r.x + 3, r.y + 6, r.w - 6, r.h - 12, 8);
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.10);
+            cairo_fill(cr);
+        }
+
+        uint32_t fg = it->active ? 0xff0c0c0eu : (it->enabled ? TEXT_COLOR : 0x55606068u);
+        double cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        switch (it->kind) {
+        case TBI_TOOL:
+            draw_tool_icon(cr, it->tool, cx, cy, 16, fg);
+            break;
+        case TBI_UNDO:
+            draw_undo_icon(cr, cx, cy, false, fg);
+            break;
+        case TBI_REDO:
+            draw_undo_icon(cr, cx, cy, true, fg);
+            break;
+        case TBI_COPY:
+            draw_copy_icon(cr, cx, cy, fg);
+            break;
+        case TBI_SAVE:
+            draw_save_icon(cr, cx, cy, fg);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Escena                                                              */
+/* ------------------------------------------------------------------ */
+
+static void draw_shot_fill(App *app, cairo_t *cr) {
+    Overlay *o = &app->overlay;
+    if (!o->shot || o->shot_width <= 0 || o->shot_height <= 0)
+        return;
+    cairo_save(cr);
+    cairo_scale(cr, (double)o->width / o->shot_width,
+                (double)o->height / o->shot_height);
+    cairo_set_source_surface(cr, o->shot, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
+static bool selection_valid(const App *app) {
+    return app->has_selection && app->selection.w >= 1 && app->selection.h >= 1;
+}
+
+static const int HANDLE_POS[8][2] = {
+    {0, 0}, {1, 0}, {2, 0}, {2, 1}, {2, 2}, {1, 2}, {0, 2}, {0, 1},
+};
+
+static void handle_center(const RectD *r, int index, double *x, double *y) {
+    *x = r->x + r->w * HANDLE_POS[index][0] / 2.0;
+    *y = r->y + r->h * HANDLE_POS[index][1] / 2.0;
+}
+
+static void draw_selection_chrome(App *app, cairo_t *cr) {
+    RectD s = app->selection;
+    cairo_set_line_width(cr, 3.0);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+    cairo_rectangle(cr, s.x, s.y, s.w, s.h);
+    cairo_stroke(cr);
+
+    set_argb(cr, ACCENT, 1);
+    cairo_set_line_width(cr, 1.5);
+    cairo_rectangle(cr, s.x + 0.75, s.y + 0.75, s.w - 1.5, s.h - 1.5);
+    cairo_stroke(cr);
+
+    if (app->tool == TOOL_SELECT) {
+        for (int i = 0; i < 8; i++) {
+            double x, y;
+            handle_center(&s, i, &x, &y);
+            rounded_rect(cr, x - 3.5, y - 3.5, 7, 7, 1.5);
+            set_argb(cr, WHITE, 1);
+            cairo_fill_preserve(cr);
+            set_argb(cr, ACCENT, 1);
+            cairo_set_line_width(cr, 1.2);
+            cairo_stroke(cr);
+        }
+    }
+
+    char label[64];
+    snprintf(label, sizeof label, "%d × %d px", (int)llround(s.w),
+             (int)llround(s.h));
+    set_font(cr, 12, true);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, label, &ext);
+    double pill_w = ext.width + 20;
+    double pill_h = ext.height + 12;
+    double lx = clampd(s.x, 8, app->overlay.width - pill_w - 8);
+    double ly = s.y > pill_h + 14 ? s.y - pill_h - 8 : s.y + 8;
+    pill_at(cr, lx, ly, label, 10, 6, 0xe6101012u, ACCENT, WHITE, 12, true);
+}
+
+static void draw_hints(App *app, cairo_t *cr) {
+    const char *hint;
+    if (app->editing_text)
+        hint = "Escribe el texto  ·  Enter confirmar  ·  Esc cancelar  ·  Retroceso borrar  ·  [ ] tamaño";
+    else if (!app->has_selection)
+        hint = "Arrastra para seleccionar un área  ·  1-5 herramienta  ·  C color  ·  Esc salir";
+    else if (app->tool == TOOL_SELECT)
+        hint = "Mueve el área desde dentro  ·  bordes/esquinas para redimensionar  ·  Enter guardar  ·  Ctrl+C copiar";
+    else if (app->tool == TOOL_TEXT)
+        hint = "Haz clic dentro del área para escribir  ·  C color  ·  [ ] tamaño  ·  Enter guardar";
+    else
+        hint = "Dibuja dentro del área  ·  C cambia color  ·  [ ] grosor  ·  Ctrl+Z deshacer  ·  Enter guardar";
+    set_font(cr, 11.5, false);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, hint, &ext);
+    double w = ext.width + 28, h = ext.height + 14;
+    double x = (app->overlay.width - w) / 2;
+    double y = app->overlay.height - h - 16;
+    if (x < 8)
+        x = 8;
+    pill_at(cr, x, y, hint, 14, 7, 0xb0000000u, 0, 0xddffffffu, 11.5, false);
+}
+
+static void draw_text_editor(App *app, cairo_t *cr) {
+    RectD s = app->selection;
+    double x = s.x + app->text_x;
+    double y = s.y + app->text_y;
+    set_font(cr, app->font_size, false);
+    cairo_font_extents_t fe;
+    cairo_font_extents(cr, &fe);
+    cairo_text_extents_t te;
+    cairo_text_extents(cr, app->text_buffer, &te);
+    double advance = app->text_len ? te.x_advance : 0;
+
+    double box_w = fmax(advance, 70) + 12;
+    rounded_rect(cr, x - 5, y - fe.ascent - 5, box_w,
+                 fe.ascent + fe.descent + 10, 4);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.48);
+    cairo_fill(cr);
+
+    uint32_t color = palette_color(app->color_index);
+    if (app->text_len == 0) {
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.55);
+        cairo_move_to(cr, x, y);
+        cairo_show_text(cr, "Escribe…");
+    } else {
+        cairo_move_to(cr, x + 1, y + 1);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.65);
+        cairo_show_text(cr, app->text_buffer);
+        cairo_move_to(cr, x, y);
+        set_argb(cr, color, 1);
+        cairo_show_text(cr, app->text_buffer);
+    }
+
+    set_argb(cr, color, 1);
+    cairo_set_line_width(cr, 1.6);
+    cairo_move_to(cr, x + advance + 1, y - fe.ascent);
+    cairo_line_to(cr, x + advance + 1, y + fe.descent);
+    cairo_stroke(cr);
+}
+
+static void draw_scene(App *app, cairo_t *cr) {
+    Overlay *o = &app->overlay;
+    draw_shot_fill(app, cr);
+
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.48);
+    cairo_paint(cr);
+
+    if (selection_valid(app)) {
+        RectD s = app->selection;
+        cairo_save(cr);
+        cairo_rectangle(cr, s.x, s.y, s.w, s.h);
+        cairo_clip(cr);
+        draw_shot_fill(app, cr);
+        cairo_restore(cr);
+
+        cairo_save(cr);
+        cairo_rectangle(cr, s.x, s.y, s.w, s.h);
+        cairo_clip(cr);
+        for (int i = 0; i < app->shapes.count; i++)
+            shape_render(cr, &app->shapes.items[i], 0, 0, 1.0);
+        if (app->drawing_shape)
+            shape_render(cr, &app->preview_shape, s.x, s.y, 0.9);
+        if (app->editing_text)
+            draw_text_editor(app, cr);
+        cairo_restore(cr);
+
+        draw_selection_chrome(app, cr);
+    } else {
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.55);
+        set_font(cr, 15, false);
+        text_center(cr, o->width / 2, o->height / 2,
+                    "Arrastra para seleccionar el área que quieres capturar");
+    }
+
+    draw_toolbar(app, cr);
+    draw_hints(app, cr);
+
+    if (app->smoke_test) {
+        cairo_set_source_rgb(cr, 1, 0, 1);
+        cairo_set_line_width(cr, 6);
+        cairo_rectangle(cr, 3, 3, o->width - 6, o->height - 6);
+        cairo_stroke(cr);
+    }
+}
+
+void render_overlay(App *app) {
+    Overlay *o = &app->overlay;
+    if (!o->configured || o->buffer_count == 0 || o->width == 0 || o->height == 0)
+        return;
+
+    ShmBuffer *buf = NULL;
+    for (int i = 0; i < o->buffer_count; i++) {
+        if (!o->buffers[i].busy) {
+            buf = &o->buffers[i];
+            break;
+        }
+    }
+    if (!buf) {
+        app->pending_frame = true;
+        return;
+    }
+
+    cairo_t *cr = cairo_create(buf->surface);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 1);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, o->buffer_scale, o->buffer_scale);
+    draw_scene(app, cr);
+    cairo_destroy(cr);
+
+    wl_surface_attach(o->surface, buf->wl_buffer, 0, 0);
+    wl_surface_damage_buffer(o->surface, 0, 0, buf->width, buf->height);
+    wl_surface_commit(o->surface);
+    buf->busy = true;
+    app->dirty = false;
+    app->pending_frame = false;
+}

@@ -1,0 +1,7 @@
+# Artefactos de compilación
+/build/
+/niri-shot
+
+# Paquetes y capturas de prueba
+*.pkg.tar.*
+*.png
