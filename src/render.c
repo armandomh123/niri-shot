@@ -387,6 +387,15 @@ bool toolbar_click(App *app, double x, double y) {
     return true;
 }
 
+/* Región que ocupa la barra (con margen): la usa el daño parcial cuando
+ * solo cambia el hover o el estado de un botón. */
+RectD toolbar_bounds(App *app) {
+    if (!app->overlay.configured)
+        return (RectD){0, 0, 0, 0};
+    TbLayout l = toolbar_layout(app);
+    return (RectD){l.bar.x - 6, l.bar.y - 6, l.bar.w + 12, l.bar.h + 12};
+}
+
 static void draw_toolbar(App *app, cairo_t *cr) {
     TbLayout l = toolbar_layout(app);
     rounded_rect(cr, l.bar.x, l.bar.y, l.bar.w, l.bar.h, 13);
@@ -472,11 +481,16 @@ static void draw_shot_fill(App *app, cairo_t *cr) {
     Overlay *o = &app->overlay;
     if (!o->shot || o->shot_width <= 0 || o->shot_height <= 0)
         return;
+    double sx = (double)o->width / o->shot_width;
+    double sy = (double)o->height / o->shot_height;
     cairo_save(cr);
-    cairo_scale(cr, (double)o->width / o->shot_width,
-                (double)o->height / o->shot_height);
+    cairo_scale(cr, sx, sy);
     cairo_set_source_surface(cr, o->shot, 0, 0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    /* Con escala neta 1:1 no hay nada que interpolar. */
+    double net = o->buffer_scale * sx;
+    cairo_pattern_set_filter(cairo_get_source(cr),
+                             fabs(net - 1.0) < 0.01 ? CAIRO_FILTER_NEAREST
+                                                   : CAIRO_FILTER_BILINEAR);
     cairo_paint(cr);
     cairo_restore(cr);
 }
@@ -492,6 +506,31 @@ static const int HANDLE_POS[8][2] = {
 static void handle_center(const RectD *r, int index, double *x, double *y) {
     *x = r->x + r->w * HANDLE_POS[index][0] / 2.0;
     *y = r->y + r->h * HANDLE_POS[index][1] / 2.0;
+}
+
+/* Geometría de la píldora con el tamaño de la selección. Se comparte entre
+ * el dibujo y el cálculo de la región dañada: la píldora se ancla al borde de
+ * la pantalla y puede quedar fuera del rectángulo de la selección. */
+static RectD pill_rect_for(App *app, RectD s, char *label, size_t label_size) {
+    snprintf(label, label_size, "%d × %d px", (int)llround(s.w),
+             (int)llround(s.h));
+    cairo_surface_t *tmp = cairo_image_surface_create(CAIRO_FORMAT_A1, 1, 1);
+    cairo_t *cr = cairo_create(tmp);
+    set_font(cr, 12, true);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, label, &ext);
+    cairo_destroy(cr);
+    cairo_surface_destroy(tmp);
+    double pill_w = ext.width + 20;
+    double pill_h = ext.height + 12;
+    double lx = clampd(s.x, 8, app->overlay.width - pill_w - 8);
+    double ly = s.y > pill_h + 14 ? s.y - pill_h - 8 : s.y + 8;
+    return (RectD){lx, ly, pill_w, pill_h};
+}
+
+RectD selection_pill_bounds(App *app, RectD selection) {
+    char label[64];
+    return pill_rect_for(app, selection, label, sizeof label);
 }
 
 static void draw_selection_chrome(App *app, cairo_t *cr) {
@@ -520,16 +559,8 @@ static void draw_selection_chrome(App *app, cairo_t *cr) {
     }
 
     char label[64];
-    snprintf(label, sizeof label, "%d × %d px", (int)llround(s.w),
-             (int)llround(s.h));
-    set_font(cr, 12, true);
-    cairo_text_extents_t ext;
-    cairo_text_extents(cr, label, &ext);
-    double pill_w = ext.width + 20;
-    double pill_h = ext.height + 12;
-    double lx = clampd(s.x, 8, app->overlay.width - pill_w - 8);
-    double ly = s.y > pill_h + 14 ? s.y - pill_h - 8 : s.y + 8;
-    pill_at(cr, lx, ly, label, 10, 6, 0xe6101012u, ACCENT, WHITE, 12, true);
+    RectD pill = pill_rect_for(app, s, label, sizeof label);
+    pill_at(cr, pill.x, pill.y, label, 10, 6, 0xe6101012u, ACCENT, WHITE, 12, true);
 }
 
 static void draw_hints(App *app, cairo_t *cr) {
@@ -730,15 +761,18 @@ static void draw_scene(App *app, cairo_t *cr) {
     Overlay *o = &app->overlay;
     draw_shot_fill(app, cr);
 
-    cairo_set_source_rgba(cr, 0, 0, 0, 0.48);
-    cairo_paint(cr);
-
     if (selection_valid(app)) {
         RectD s = app->selection;
+
+        /* Oscurecer solo el exterior de la selección: antes se velaba toda
+         * la pantalla y se volvía a pintar la captura dentro, duplicando el
+         * trabajo por frame. */
         cairo_save(cr);
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        cairo_rectangle(cr, 0, 0, o->width, o->height);
         cairo_rectangle(cr, s.x, s.y, s.w, s.h);
-        cairo_clip(cr);
-        draw_shot_fill(app, cr);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.48);
+        cairo_fill(cr);
         cairo_restore(cr);
 
         cairo_save(cr);
@@ -759,6 +793,8 @@ static void draw_scene(App *app, cairo_t *cr) {
 
         draw_selection_chrome(app, cr);
     } else {
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.48);
+        cairo_paint(cr);
         cairo_set_source_rgba(cr, 1, 1, 1, 0.55);
         set_font(cr, 15, false);
         text_center(cr, o->width / 2, o->height / 2,
@@ -795,19 +831,77 @@ void render_overlay(App *app) {
         return;
     }
 
+    bool full = app->damage_full || !buf->valid;
+    RectD d = app->damage;
+    if (!full) {
+        if (d.w <= 0 || d.h <= 0) {
+            app->dirty = false;
+            return;
+        }
+        /* Margen para cubrir antialiasing en los bordes del daño. */
+        double x0 = fmax(0, d.x - 2);
+        double y0 = fmax(0, d.y - 2);
+        double x1 = fmin(o->width, d.x + d.w + 2);
+        double y1 = fmin(o->height, d.y + d.h + 2);
+        d = (RectD){x0, y0, x1 - x0, y1 - y0};
+        if (d.w <= 0 || d.h <= 0) {
+            app->dirty = false;
+            return;
+        }
+        if (d.x <= 0 && d.y <= 0 && d.x + d.w >= o->width &&
+            d.y + d.h >= o->height)
+            full = true;
+    }
+    if (full) {
+        d = (RectD){0, 0, (double)o->width, (double)o->height};
+    } else if (o->last_buffer && o->last_buffer != buf &&
+               o->last_buffer->size == buf->size) {
+        /* El compositor puede mostrar el buffer entero (p. ej. scanout) y no
+         * solo la región dañada: se parte del último frame vigente antes de
+         * pintar el daño para que cada buffer commiteado esté completo. */
+        cairo_surface_flush(buf->surface);
+        memcpy(buf->data, o->last_buffer->data, buf->size);
+        cairo_surface_mark_dirty(buf->surface);
+    }
+
     cairo_t *cr = cairo_create(buf->surface);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, 0, 0, 0, 1);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, o->buffer_scale, o->buffer_scale);
+    /* Clip alineado a píxel: dentro del daño el resultado debe ser idéntico
+     * a un repintado completo. */
+    double cx = floor(d.x), cy = floor(d.y);
+    double cw = ceil(d.x + d.w) - cx, ch = ceil(d.y + d.h) - cy;
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+    cairo_rectangle(cr, cx, cy, cw, ch);
+    cairo_clip(cr);
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
+    if (!o->shot) {
+        /* La captura cubre todo el overlay: solo hace falta limpiar cuando
+         * no la hay. */
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgba(cr, 0, 0, 0, 1);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    }
     draw_scene(app, cr);
     cairo_destroy(cr);
 
+    int bx0 = (int)floor(d.x * o->buffer_scale);
+    int by0 = (int)floor(d.y * o->buffer_scale);
+    int bx1 = (int)ceil((d.x + d.w) * o->buffer_scale);
+    int by1 = (int)ceil((d.y + d.h) * o->buffer_scale);
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > buf->width) bx1 = buf->width;
+    if (by1 > buf->height) by1 = buf->height;
+
     wl_surface_attach(o->surface, buf->wl_buffer, 0, 0);
-    wl_surface_damage_buffer(o->surface, 0, 0, buf->width, buf->height);
+    wl_surface_damage_buffer(o->surface, bx0, by0, bx1 - bx0, by1 - by0);
     wl_surface_commit(o->surface);
     buf->busy = true;
+    buf->valid = true;
+    o->last_buffer = buf;
     app->dirty = false;
     app->pending_frame = false;
+    app->damage_full = false;
+    app->damage = (RectD){0, 0, 0, 0};
 }

@@ -82,8 +82,13 @@ bool shm_buffer_init(App *app, ShmBuffer *buf, int width, int height, int stride
     wl_buffer_add_listener(buf->wl_buffer, &buffer_listener, buf);
 
     if (create_surface) {
+        /* El overlay es opaco: XRGB8888 se corresponde con RGB24 y evita
+         * mezclar un canal alpha que no tiene significado. */
+        cairo_format_t cformat = format == WL_SHM_FORMAT_XRGB8888
+                                     ? CAIRO_FORMAT_RGB24
+                                     : CAIRO_FORMAT_ARGB32;
         buf->surface = cairo_image_surface_create_for_data(
-            buf->data, CAIRO_FORMAT_ARGB32, width, height, stride);
+            buf->data, cformat, width, height, stride);
         if (cairo_surface_status(buf->surface) != CAIRO_STATUS_SUCCESS) {
             cairo_surface_destroy(buf->surface);
             buf->surface = NULL;

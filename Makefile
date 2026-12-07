@@ -8,12 +8,17 @@ PKG_CONFIG     ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 
 PREFIX ?= $(HOME)/.local
+NATIVE ?= 0
 BUILD  := build
 PROTO  := protocols
 
 PKGS := wayland-client wayland-cursor cairo xkbcommon
 
-CFLAGS  += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -O2 -g -I$(BUILD)
+CFLAGS  += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -O3 -g -I$(BUILD)
+CFLAGS  += -flto
+ifeq ($(NATIVE),1)
+CFLAGS  += -march=native
+endif
 CFLAGS  += $(shell $(PKG_CONFIG) --cflags $(PKGS))
 LDLIBS  += $(shell $(PKG_CONFIG) --libs $(PKGS)) -lm
 

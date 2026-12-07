@@ -15,7 +15,7 @@
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
 #define NS_PALETTE_COUNT 6
-#define NS_MAX_BUFFERS 2
+#define NS_MAX_BUFFERS 3
 
 typedef struct {
     double x, y, w, h;
@@ -83,6 +83,7 @@ typedef struct {
     size_t size;
     int width, height, stride;
     bool busy;
+    bool valid; /* alguna vez se pintó completo: seguro para daño parcial */
     cairo_surface_t *surface;
 } ShmBuffer;
 
@@ -110,6 +111,7 @@ typedef struct {
     bool closed;
     ShmBuffer buffers[NS_MAX_BUFFERS];
     int buffer_count;
+    ShmBuffer *last_buffer; /* último buffer commiteado (contenido vigente) */
     cairo_surface_t *shot;
     int shot_width, shot_height;
 } Overlay;
@@ -185,6 +187,11 @@ struct App {
     bool running;
     bool grab_keyboard;
 
+    /* Región pendiente de repintar, en coordenadas lógicas. Si
+     * damage_full está activo se repinta todo el overlay. */
+    RectD damage;
+    bool damage_full;
+
     bool smoke_test;
     bool capture_test;
     const char *capture_test_path;
@@ -216,11 +223,14 @@ bool shapes_redo(ShapeStore *s);
 bool shapes_delete_last(ShapeStore *s);
 void shape_render(cairo_t *cr, const Shape *s, double ox, double oy, double alpha,
                   const ShapeSource *src);
+void shapes_render_cache_free(void);
 
 /* render.c */
 void render_overlay(App *app);
 int toolbar_hit(App *app, double x, double y);
 bool toolbar_click(App *app, double x, double y);
+RectD toolbar_bounds(App *app);
+RectD selection_pill_bounds(App *app, RectD selection);
 const char *tool_name(Tool t);
 uint32_t palette_color(int index);
 
@@ -229,6 +239,7 @@ bool save_capture(App *app, bool copy_clipboard, bool notify, char **path_out);
 
 /* main.c */
 void request_redraw(App *app);
+void request_damage(App *app, RectD rect);
 void update_cursor(App *app);
 void finish_with_export(App *app, bool copy);
 

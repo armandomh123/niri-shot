@@ -106,11 +106,44 @@ bool shapes_delete_last(ShapeStore *s) {
 }
 
 #define BLUR_MAX_DIM 512
+#define BLUR_CACHE_SLOTS 8
 
-/* Desenfoque de caja separable sobre píxeles ARGB. */
+/* Cache de tiles desenfocados. Las anotaciones confirmadas se redibujan en
+ * cada frame, así que sin cache cada una repetía el downscale y las dos
+ * pasadas del blur. La clave es la geometría efectiva de muestreo más la
+ * captura de origen: undo/redo y mover la selección reutilizan el tile. */
+typedef struct {
+    bool used;
+    cairo_surface_t *tile;
+    int tw, th;
+    double dx, dy, w, h;
+    double scale_x, scale_y, off_x, off_y;
+    const uint32_t *pixels;
+    int shot_w, shot_h;
+} BlurCacheEntry;
+
+static BlurCacheEntry blur_cache[BLUR_CACHE_SLOTS];
+static int blur_cache_next;
+
+void shapes_render_cache_free(void) {
+    for (int i = 0; i < BLUR_CACHE_SLOTS; i++) {
+        if (blur_cache[i].tile)
+            cairo_surface_destroy(blur_cache[i].tile);
+    }
+    memset(blur_cache, 0, sizeof blur_cache);
+    blur_cache_next = 0;
+}
+
+/* Desenfoque de caja separable sobre píxeles XRGB. La división por la
+ * ventana se sustituye por un recíproco entero exacto para estos rangos. */
+static inline uint32_t div_win(uint32_t v, uint32_t recip) {
+    return (uint32_t)(((uint64_t)v * recip) >> 32);
+}
+
 static void box_blur_h(const uint32_t *src, uint32_t *dst, int w, int h,
                        int pitch, int r) {
     int win = 2 * r + 1;
+    uint32_t recip = (uint32_t)(((1ull << 32) + (uint32_t)win - 1) / (uint32_t)win);
     for (int y = 0; y < h; y++) {
         const uint32_t *row = src + (size_t)y * pitch;
         uint32_t *out = dst + (size_t)y * pitch;
@@ -124,8 +157,8 @@ static void box_blur_h(const uint32_t *src, uint32_t *dst, int w, int h,
             sb += p & 0xff;
         }
         for (int x = 0; x < w; x++) {
-            out[x] = ((sa / win) << 24) | ((sr / win) << 16) |
-                     ((sg / win) << 8) | (sb / win);
+            out[x] = (div_win(sa, recip) << 24) | (div_win(sr, recip) << 16) |
+                     (div_win(sg, recip) << 8) | div_win(sb, recip);
             int xo = x - r < 0 ? 0 : x - r;
             int xi = x + r + 1 >= w ? w - 1 : x + r + 1;
             uint32_t po = row[xo], pi = row[xi];
@@ -137,32 +170,96 @@ static void box_blur_h(const uint32_t *src, uint32_t *dst, int w, int h,
     }
 }
 
-static void box_blur_v(const uint32_t *src, uint32_t *dst, int w, int h,
-                       int pitch, int r) {
-    int win = 2 * r + 1;
-    for (int x = 0; x < w; x++) {
-        uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
-        for (int k = -r; k <= r; k++) {
-            int yy = k < 0 ? 0 : (k >= h ? h - 1 : k);
-            uint32_t p = src[(size_t)yy * pitch + x];
-            sa += p >> 24;
-            sr += (p >> 16) & 0xff;
-            sg += (p >> 8) & 0xff;
-            sb += p & 0xff;
-        }
-        for (int y = 0; y < h; y++) {
-            dst[(size_t)y * pitch + x] = ((sa / win) << 24) | ((sr / win) << 16) |
-                                         ((sg / win) << 8) | (sb / win);
-            int yo = y - r < 0 ? 0 : y - r;
-            int yi = y + r + 1 >= h ? h - 1 : y + r + 1;
-            uint32_t po = src[(size_t)yo * pitch + x];
-            uint32_t pi = src[(size_t)yi * pitch + x];
-            sa = sa - (po >> 24) + (pi >> 24);
-            sr = sr - ((po >> 16) & 0xff) + ((pi >> 16) & 0xff);
-            sg = sg - ((po >> 8) & 0xff) + ((pi >> 8) & 0xff);
-            sb = sb - (po & 0xff) + (pi & 0xff);
+/* Traspone un bloque w×h. El pase vertical del blur recorre columnas y es
+ * hostil a la caché; hacerlo como horizontal sobre la imagen traspuesta es
+ * mucho más rápido. */
+static void transpose(const uint32_t *src, int src_pitch, uint32_t *dst,
+                      int dst_pitch, int w, int h) {
+    enum { T = 16 };
+    for (int y = 0; y < h; y += T)
+        for (int x = 0; x < w; x += T)
+            for (int j = y; j < y + T && j < h; j++)
+                for (int i = x; i < x + T && i < w; i++)
+                    dst[(size_t)i * dst_pitch + j] = src[(size_t)j * src_pitch + i];
+}
+
+static bool blur_passes(uint32_t *pix, int w, int h, int pitch, int radius) {
+    uint32_t *aux = malloc((size_t)h * pitch * sizeof *aux);
+    uint32_t *tmp = malloc((size_t)w * h * sizeof *tmp);
+    if (!aux || !tmp) {
+        free(aux);
+        free(tmp);
+        return false;
+    }
+    box_blur_h(pix, aux, w, h, pitch, radius);
+    /* Trasponer: h columnas y w filas, cada fila mide h. */
+    transpose(aux, pitch, tmp, h, w, h);
+    box_blur_h(tmp, aux, h, w, h, radius);
+    transpose(aux, h, pix, pitch, h, w);
+    free(aux);
+    free(tmp);
+    return true;
+}
+
+/* Genera el tile reducido y desenfocado de una figura. Devuelve false si no
+ * hay memoria. */
+static bool blur_tile_build(BlurCacheEntry *e, double dx, double dy, double w,
+                            double h, const ShapeSource *src,
+                            const uint32_t *spix, int sw, int sh, int spitch) {
+    double sx0 = dx * src->scale_x + src->off_x;
+    double sy0 = dy * src->scale_y + src->off_y;
+    double rw = fmax(1, w * src->scale_x);
+    double rh = fmax(1, h * src->scale_y);
+
+    int tw = (int)lround(rw);
+    int th = (int)lround(rh);
+    if (tw > BLUR_MAX_DIM) tw = BLUR_MAX_DIM;
+    if (th > BLUR_MAX_DIM) th = BLUR_MAX_DIM;
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+
+    /* RGB24: el resultado del blur es opaco y así no arrastramos el canal
+     * alpha de la captura (que en XRGB no tiene significado). */
+    cairo_surface_t *tile = cairo_image_surface_create(CAIRO_FORMAT_RGB24, tw, th);
+    if (cairo_surface_status(tile) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(tile);
+        return false;
+    }
+    int tpitch = cairo_image_surface_get_stride(tile) / 4;
+    uint32_t *tp = (uint32_t *)cairo_image_surface_get_data(tile);
+
+    for (int j = 0; j < th; j++) {
+        int sy = (int)(sy0 + (j + 0.5) * rh / th);
+        sy = sy < 0 ? 0 : (sy >= sh ? sh - 1 : sy);
+        for (int i = 0; i < tw; i++) {
+            int sx = (int)(sx0 + (i + 0.5) * rw / tw);
+            sx = sx < 0 ? 0 : (sx >= sw ? sw - 1 : sx);
+            tp[(size_t)j * tpitch + i] = spix[(size_t)sy * spitch + sx];
         }
     }
+
+    int radius = (int)(fmin(tw, th) / 8.0);
+    if (radius < 2)
+        radius = 2;
+    blur_passes(tp, tw, th, tpitch, radius);
+    cairo_surface_mark_dirty(tile);
+
+    e->used = true;
+    e->tile = tile;
+    e->tw = tw;
+    e->th = th;
+    e->dx = dx;
+    e->dy = dy;
+    e->w = w;
+    e->h = h;
+    e->scale_x = src->scale_x;
+    e->scale_y = src->scale_y;
+    e->off_x = src->off_x;
+    e->off_y = src->off_y;
+    e->pixels = spix;
+    e->shot_w = sw;
+    e->shot_h = sh;
+    return true;
 }
 
 /* Redacción: muestra la captura bajo el rectángulo en una rejilla reducida y
@@ -178,7 +275,8 @@ static void render_blur(cairo_t *cr, const Shape *s, double ox, double oy,
     cairo_surface_t *shot = src ? src->surface : NULL;
     bool usable = shot &&
                   cairo_surface_get_type(shot) == CAIRO_SURFACE_TYPE_IMAGE &&
-                  cairo_image_surface_get_format(shot) == CAIRO_FORMAT_ARGB32;
+                  (cairo_image_surface_get_format(shot) == CAIRO_FORMAT_ARGB32 ||
+                   cairo_image_surface_get_format(shot) == CAIRO_FORMAT_RGB24);
     if (!usable) {
         cairo_rectangle(cr, dx, dy, w, h);
         cairo_set_source_rgba(cr, 0, 0, 0, 0.9);
@@ -194,57 +292,39 @@ static void render_blur(cairo_t *cr, const Shape *s, double ox, double oy,
     if (!spix || sw <= 0 || sh <= 0)
         return;
 
-    double sx0 = dx * src->scale_x + src->off_x;
-    double sy0 = dy * src->scale_y + src->off_y;
-    double rw = fmax(1, w * src->scale_x);
-    double rh = fmax(1, h * src->scale_y);
-
-    int tw = (int)lround(rw);
-    int th = (int)lround(rh);
-    if (tw > BLUR_MAX_DIM) tw = BLUR_MAX_DIM;
-    if (th > BLUR_MAX_DIM) th = BLUR_MAX_DIM;
-    if (tw < 1) tw = 1;
-    if (th < 1) th = 1;
-
-    cairo_surface_t *tmp = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw, th);
-    if (cairo_surface_status(tmp) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(tmp);
-        return;
-    }
-    int tpitch = cairo_image_surface_get_stride(tmp) / 4;
-    uint32_t *tp = (uint32_t *)cairo_image_surface_get_data(tmp);
-
-    for (int j = 0; j < th; j++) {
-        int sy = (int)(sy0 + (j + 0.5) * rh / th);
-        sy = sy < 0 ? 0 : (sy >= sh ? sh - 1 : sy);
-        for (int i = 0; i < tw; i++) {
-            int sx = (int)(sx0 + (i + 0.5) * rw / tw);
-            sx = sx < 0 ? 0 : (sx >= sw ? sw - 1 : sx);
-            tp[(size_t)j * tpitch + i] = spix[(size_t)sy * spitch + sx];
+    BlurCacheEntry *entry = NULL;
+    for (int i = 0; i < BLUR_CACHE_SLOTS; i++) {
+        BlurCacheEntry *e = &blur_cache[i];
+        if (e->used && e->tile && e->dx == dx && e->dy == dy && e->w == w &&
+            e->h == h && e->scale_x == src->scale_x &&
+            e->scale_y == src->scale_y && e->off_x == src->off_x &&
+            e->off_y == src->off_y && e->pixels == spix && e->shot_w == sw &&
+            e->shot_h == sh) {
+            entry = e;
+            break;
         }
     }
-
-    int radius = (int)(fmin(tw, th) / 8.0);
-    if (radius < 2)
-        radius = 2;
-    uint32_t *aux = malloc((size_t)tpitch * th * sizeof *aux);
-    if (aux) {
-        box_blur_h(tp, aux, tw, th, tpitch, radius);
-        box_blur_v(aux, tp, tw, th, tpitch, radius);
-        free(aux);
+    if (!entry) {
+        entry = &blur_cache[blur_cache_next];
+        blur_cache_next = (blur_cache_next + 1) % BLUR_CACHE_SLOTS;
+        if (entry->tile)
+            cairo_surface_destroy(entry->tile);
+        memset(entry, 0, sizeof *entry);
+        if (!blur_tile_build(entry, dx, dy, w, h, src, spix, sw, sh, spitch)) {
+            memset(entry, 0, sizeof *entry);
+            return;
+        }
     }
-    cairo_surface_mark_dirty(tmp);
 
     cairo_save(cr);
     cairo_rectangle(cr, dx, dy, w, h);
     cairo_clip(cr);
     cairo_translate(cr, dx, dy);
-    cairo_scale(cr, w / tw, h / th);
-    cairo_set_source_surface(cr, tmp, 0, 0);
+    cairo_scale(cr, w / entry->tw, h / entry->th);
+    cairo_set_source_surface(cr, entry->tile, 0, 0);
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
     cairo_paint(cr);
     cairo_restore(cr);
-    cairo_surface_destroy(tmp);
 }
 
 void shape_render(cairo_t *cr, const Shape *s, double ox, double oy,

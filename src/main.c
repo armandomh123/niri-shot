@@ -13,6 +13,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -58,6 +59,7 @@ static void text_edit_begin(App *app, double x, double y);
 static void text_edit_cancel(App *app);
 static void text_edit_commit(App *app);
 static void text_edit_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift);
+static void ensure_compose(App *app);
 
 static bool rect_contains(RectD r, double x, double y) {
     return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
@@ -209,6 +211,52 @@ static OutputInfo *output_by_name(App *app, const char *name) {
     return NULL;
 }
 
+/* Ejecuta `niri msg --json focused-output` sin pasar por /bin/sh: ahorra el
+ * arranque del shell en cada lanzamiento. */
+static bool read_focused_output(char *buf, size_t size) {
+    int fds[2];
+    if (pipe(fds) < 0)
+        return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        if (dup2(fds[1], STDOUT_FILENO) < 0)
+            _exit(127);
+        close(fds[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execlp("niri", "niri", "msg", "--json", "focused-output", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    size_t len = 0;
+    while (len + 1 < size) {
+        ssize_t n = read(fds[0], buf + len, size - 1 - len);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        len += (size_t)n;
+    }
+    buf[len] = '\0';
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static OutputInfo *choose_output(App *app) {
     OutputInfo *found = output_by_name(app, app->output_name);
     if (found)
@@ -217,12 +265,8 @@ static OutputInfo *choose_output(App *app) {
     if (found)
         return found;
 
-    FILE *fp = popen("niri msg --json focused-output 2>/dev/null", "r");
-    if (fp) {
-        char buf[8192];
-        size_t n = fread(buf, 1, sizeof buf - 1, fp);
-        buf[n] = '\0';
-        pclose(fp);
+    char buf[8192];
+    if (read_focused_output(buf, sizeof buf)) {
         char *p = strstr(buf, "\"name\":\"");
         if (p) {
             p += 8;
@@ -353,7 +397,61 @@ void update_cursor(App *app) {
 }
 
 void request_redraw(App *app) {
+    app->damage_full = true;
     app->dirty = true;
+}
+
+/* Marca una región lógica para repintar. Si el daño acumulado ya es total
+ * no hay nada que hacer. */
+void request_damage(App *app, RectD rect) {
+    if (!isfinite(rect.x) || !isfinite(rect.y) || !isfinite(rect.w) ||
+        !isfinite(rect.h) || rect.w <= 0 || rect.h <= 0) {
+        request_redraw(app);
+        return;
+    }
+    app->dirty = true;
+    if (app->damage_full)
+        return;
+    RectD *d = &app->damage;
+    if (d->w <= 0 || d->h <= 0) {
+        *d = rect;
+        return;
+    }
+    double x0 = fmin(d->x, rect.x);
+    double y0 = fmin(d->y, rect.y);
+    double x1 = fmax(d->x + d->w, rect.x + rect.w);
+    double y1 = fmax(d->y + d->h, rect.y + rect.h);
+    *d = (RectD){x0, y0, x1 - x0, y1 - y0};
+}
+
+/* Caja del chrome de la selección: tiradores, borde y píldora con el tamaño. */
+static RectD selection_damage_rect(App *app, RectD s) {
+    RectD r = {s.x - 12, s.y - 52, s.w + 24, s.h + 64};
+    /* La píldora se ancla al borde de la pantalla cuando la selección está
+     * cerca de él, así que puede quedar fuera de la caja. */
+    RectD pill = selection_pill_bounds(app, s);
+    double x0 = fmin(r.x, pill.x), y0 = fmin(r.y, pill.y);
+    double x1 = fmax(r.x + r.w, pill.x + pill.w);
+    double y1 = fmax(r.y + r.h, pill.y + pill.h);
+    return (RectD){x0, y0, x1 - x0, y1 - y0};
+}
+
+/* Franja del editor de texto (el texto va recortado por la selección). */
+static RectD text_editor_damage_for(App *app, double font_size) {
+    RectD s = app->selection;
+    double top = s.y + app->text_y - font_size * 2 - 16;
+    return (RectD){s.x, top, s.w, font_size * 4 + 32};
+}
+
+/* Caja de una figura de previsualización en coordenadas de pantalla. */
+static RectD shape_damage_rect(App *app, const Shape *s) {
+    RectD sel = app->selection;
+    double x0 = sel.x + fmin(s->x0, s->x1);
+    double y0 = sel.y + fmin(s->y0, s->y1);
+    double x1 = sel.x + fmax(s->x0, s->x1);
+    double y1 = sel.y + fmax(s->y0, s->y1);
+    double m = fmax(24, s->width * 3 + 10);
+    return (RectD){x0 - m, y0 - m, x1 - x0 + 2 * m, y1 - y0 + 2 * m};
 }
 
 static void select_all(App *app) {
@@ -367,11 +465,13 @@ static void select_all(App *app) {
 static void nudge_selection(App *app, double dx, double dy) {
     if (!app->has_selection)
         return;
+    RectD before = app->selection;
     app->selection.x = clampd(app->selection.x + dx, 0,
                               app->overlay.width - app->selection.w);
     app->selection.y = clampd(app->selection.y + dy, 0,
                               app->overlay.height - app->selection.h);
-    request_redraw(app);
+    request_damage(app, selection_damage_rect(app, before));
+    request_damage(app, selection_damage_rect(app, app->selection));
 }
 
 /* ------------------------------------------------------------------ */
@@ -577,7 +677,7 @@ static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t seria
     app->pointer_inside = false;
     app->pointer_enter_serial = 0;
     app->hover_item = -1;
-    request_redraw(app);
+    request_damage(app, toolbar_bounds(app));
 }
 
 static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time,
@@ -593,10 +693,12 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
     int hover = toolbar_hit(app, x, y);
     if (hover != app->hover_item) {
         app->hover_item = hover;
-        app->dirty = true;
+        request_damage(app, toolbar_bounds(app));
     }
 
     if (app->drag == DRAG_NEW) {
+        bool was_valid = app->selection.w >= 1 && app->selection.h >= 1;
+        RectD before = app->selection;
         double x1 = clampd(x, 0, app->overlay.width);
         double y1 = clampd(y, 0, app->overlay.height);
         bool shift = app->xkb_state &&
@@ -614,18 +716,30 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
                                  fmin(app->drag_start_y, y1),
                                  fabs(x1 - app->drag_start_x),
                                  fabs(y1 - app->drag_start_y)};
-        app->dirty = true;
+        bool now_valid = app->selection.w >= 1 && app->selection.h >= 1;
+        if (was_valid != now_valid) {
+            /* Aparece o desaparece el velo completo y el texto central. */
+            request_redraw(app);
+        } else {
+            request_damage(app, selection_damage_rect(app, before));
+            request_damage(app, selection_damage_rect(app, app->selection));
+        }
     } else if (app->drag == DRAG_MOVE) {
+        RectD before = app->selection;
         RectD o = app->drag_origin;
         app->selection.x = clampd(o.x + (x - app->drag_start_x), 0,
                                    app->overlay.width - o.w);
         app->selection.y = clampd(o.y + (y - app->drag_start_y), 0,
                                    app->overlay.height - o.h);
-        app->dirty = true;
+        request_damage(app, selection_damage_rect(app, before));
+        request_damage(app, selection_damage_rect(app, app->selection));
     } else if (app->drag == DRAG_RESIZE) {
+        RectD before = app->selection;
         resize_selection(app, x, y);
-        app->dirty = true;
+        request_damage(app, selection_damage_rect(app, before));
+        request_damage(app, selection_damage_rect(app, app->selection));
     } else if (app->drag == DRAG_SHAPE) {
+        RectD before = shape_damage_rect(app, &app->preview_shape);
         RectD s = app->selection;
         double lx = clampd(x - s.x, 0, s.w);
         double ly = clampd(y - s.y, 0, s.h);
@@ -644,7 +758,8 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
         }
         app->preview_shape.x1 = lx;
         app->preview_shape.y1 = ly;
-        app->dirty = true;
+        request_damage(app, before);
+        request_damage(app, shape_damage_rect(app, &app->preview_shape));
     }
     update_cursor(app);
 }
@@ -700,11 +815,19 @@ static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time,
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL)
         return;
     double v = wl_fixed_to_double(value);
-    if (app->tool == TOOL_TEXT || app->editing_text)
+    if (app->editing_text) {
+        double old_font = app->font_size;
         app->font_size = clampd(app->font_size + (v > 0 ? 2 : -2), 8, 72);
-    else
-        app->line_width = clampd(app->line_width + (v > 0 ? 1 : -1), 1, 12);
-    request_redraw(app);
+        request_damage(app, text_editor_damage_for(app, old_font));
+        request_damage(app, text_editor_damage_for(app, app->font_size));
+    } else {
+        if (app->tool == TOOL_TEXT)
+            app->font_size = clampd(app->font_size + (v > 0 ? 2 : -2), 8, 72);
+        else
+            app->line_width = clampd(app->line_width + (v > 0 ? 1 : -1), 1, 12);
+        if (app->has_selection)
+            request_damage(app, selection_damage_rect(app, app->selection));
+    }
 }
 
 static void pointer_frame(void *data, struct wl_pointer *pointer) {
@@ -768,8 +891,27 @@ void finish_with_export(App *app, bool copy) {
 /* Edición de texto                                                    */
 /* ------------------------------------------------------------------ */
 
+/* La tabla de compose se parsea solo cuando se empieza a escribir: forma
+ * parte del arranque y casi nunca se usa. */
+static void ensure_compose(App *app) {
+    if (app->compose_state || app->compose_table || !app->xkb_context)
+        return;
+    const char *locale = setlocale(LC_CTYPE, NULL);
+    if (!locale || !*locale)
+        locale = "en_US.UTF-8";
+    app->compose_table = xkb_compose_table_new_from_locale(
+        app->xkb_context, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (!app->compose_table)
+        app->compose_table = xkb_compose_table_new_from_locale(
+            app->xkb_context, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (app->compose_table)
+        app->compose_state = xkb_compose_state_new(app->compose_table,
+                                                   XKB_COMPOSE_STATE_NO_FLAGS);
+}
+
 static void text_edit_begin(App *app, double x, double y) {
     RectD sel = app->selection;
+    ensure_compose(app);
     app->editing_text = true;
     app->text_len = 0;
     app->text_buffer[0] = '\0';
@@ -828,7 +970,7 @@ static void text_delete_last_cp(App *app) {
         i--;
     app->text_len = i;
     app->text_buffer[i] = '\0';
-    request_redraw(app);
+    request_damage(app, text_editor_damage_for(app, app->font_size));
 }
 
 static void text_append(App *app, const char *utf8, size_t len) {
@@ -837,7 +979,7 @@ static void text_append(App *app, const char *utf8, size_t len) {
     memcpy(app->text_buffer + app->text_len, utf8, len);
     app->text_len += len;
     app->text_buffer[app->text_len] = '\0';
-    request_redraw(app);
+    request_damage(app, text_editor_damage_for(app, app->font_size));
 }
 
 static void text_edit_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
@@ -854,14 +996,12 @@ static void text_edit_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
         text_delete_last_cp(app);
         return;
     }
-    if (sym == XKB_KEY_bracketleft) {
-        app->font_size = clampd(app->font_size - 2, 8, 72);
-        request_redraw(app);
-        return;
-    }
-    if (sym == XKB_KEY_bracketright) {
-        app->font_size = clampd(app->font_size + 2, 8, 72);
-        request_redraw(app);
+    if (sym == XKB_KEY_bracketleft || sym == XKB_KEY_bracketright) {
+        double old_font = app->font_size;
+        app->font_size = clampd(app->font_size + (sym == XKB_KEY_bracketright ? 2 : -2),
+                                8, 72);
+        request_damage(app, text_editor_damage_for(app, old_font));
+        request_damage(app, text_editor_damage_for(app, app->font_size));
         return;
     }
     if (ctrl)
@@ -891,6 +1031,14 @@ static void text_edit_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
     text_append(app, utf8, (size_t)n);
 }
 
+/* Cambian las anotaciones: se repinta el área de la selección y la barra
+ * (los botones de undo/redo cambian de estado). */
+static void damage_shapes(App *app) {
+    if (app->has_selection)
+        request_damage(app, selection_damage_rect(app, app->selection));
+    request_damage(app, toolbar_bounds(app));
+}
+
 static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
     if (app->editing_text) {
         text_edit_key(app, sym, ctrl, shift);
@@ -909,6 +1057,7 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
     }
 
     bool handled = true;
+    bool local_damage = false;
     switch (sym) {
     case XKB_KEY_Escape:
         if (app->drag != DRAG_NONE || app->drawing_shape)
@@ -926,14 +1075,18 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
                 shapes_redo(&app->shapes);
             else
                 shapes_undo(&app->shapes);
+            damage_shapes(app);
+            local_damage = true;
         } else {
             handled = false;
         }
         break;
     case XKB_KEY_y:
-        if (ctrl)
+        if (ctrl) {
             shapes_redo(&app->shapes);
-        else
+            damage_shapes(app);
+            local_damage = true;
+        } else
             handled = false;
         break;
     case XKB_KEY_c:
@@ -945,6 +1098,8 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
             app->color_index =
                 (app->color_index + (shift ? -1 : 1) + NS_PALETTE_COUNT) %
                 NS_PALETTE_COUNT;
+            request_damage(app, toolbar_bounds(app));
+            local_damage = true;
         }
         break;
     case XKB_KEY_s:
@@ -984,7 +1139,10 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
         app->tool = TOOL_BLUR;
         break;
     case XKB_KEY_e:
-        shapes_delete_last(&app->shapes);
+        if (shapes_delete_last(&app->shapes)) {
+            damage_shapes(app);
+            local_damage = true;
+        }
         break;
     case XKB_KEY_Tab:
         app->tool = (Tool)(((int)app->tool + (shift ? -1 : 1) + TOOL_COUNT) %
@@ -1020,7 +1178,10 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
         break;
     case XKB_KEY_BackSpace:
     case XKB_KEY_Delete:
-        shapes_delete_last(&app->shapes);
+        if (shapes_delete_last(&app->shapes)) {
+            damage_shapes(app);
+            local_damage = true;
+        }
         break;
     case XKB_KEY_Left:
         nudge_selection(app, shift ? -10 : -1, 0);
@@ -1039,12 +1200,20 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
             app->font_size = clampd(app->font_size - 2, 8, 72);
         else
             app->line_width = clampd(app->line_width - 1, 1, 12);
+        if (app->has_selection) {
+            request_damage(app, selection_damage_rect(app, app->selection));
+            local_damage = true;
+        }
         break;
     case XKB_KEY_bracketright:
         if (app->tool == TOOL_TEXT)
             app->font_size = clampd(app->font_size + 2, 8, 72);
         else
             app->line_width = clampd(app->line_width + 1, 1, 12);
+        if (app->has_selection) {
+            request_damage(app, selection_damage_rect(app, app->selection));
+            local_damage = true;
+        }
         break;
     default:
         handled = false;
@@ -1053,7 +1222,7 @@ static void handle_key(App *app, xkb_keysym_t sym, bool ctrl, bool shift) {
 
     if (handled && app->tool != TOOL_SELECT)
         app->drawing_shape = false;
-    if (handled)
+    if (handled && !local_damage)
         request_redraw(app);
 }
 
@@ -1217,11 +1386,12 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer_surf
         for (int i = 0; i < o->buffer_count; i++)
             shm_buffer_fini(&o->buffers[i]);
         o->buffer_count = 0;
+        o->last_buffer = NULL;
         for (int i = 0; i < NS_MAX_BUFFERS; i++) {
             int bw = (int)width * scale;
             int bh = (int)height * scale;
             if (!shm_buffer_init(app, &o->buffers[i], bw, bh, bw * 4,
-                                 WL_SHM_FORMAT_ARGB8888, true))
+                                 WL_SHM_FORMAT_XRGB8888, true))
                 break;
             o->buffer_count++;
         }
@@ -1382,6 +1552,7 @@ static void cleanup(App *app) {
     if (app->xkb_context)
         xkb_context_unref(app->xkb_context);
     shapes_free(&app->shapes);
+    shapes_render_cache_free();
     if (app->lock_fd >= 0)
         close(app->lock_fd);
     if (app->display)
@@ -1512,19 +1683,6 @@ int main(int argc, char **argv) {
     }
 
     app->xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (app->xkb_context) {
-        const char *locale = setlocale(LC_CTYPE, NULL);
-        if (!locale || !*locale)
-            locale = "en_US.UTF-8";
-        app->compose_table = xkb_compose_table_new_from_locale(
-            app->xkb_context, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
-        if (!app->compose_table)
-            app->compose_table = xkb_compose_table_new_from_locale(
-                app->xkb_context, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
-        if (app->compose_table)
-            app->compose_state = xkb_compose_state_new(
-                app->compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
-    }
     app->registry = wl_display_get_registry(app->display);
     wl_registry_add_listener(app->registry, &registry_listener, app);
     wl_display_roundtrip(app->display);
