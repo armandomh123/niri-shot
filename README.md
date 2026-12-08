@@ -37,9 +37,10 @@ Niri's overview**, capturing what is on screen at that moment.
 While typing text: `Enter` confirms, `Esc` cancels, `Backspace` deletes the last
 character and `[` `]` change the font size.
 
-Screenshots go to `~/Pictures/Screenshots` by default, named
-`niri-shot-YYYYMMDD-HHMMSS.png`. You can change it with `--output-dir` or the
-`NIRI_SHOT_DIR` variable.
+Screenshots go to your XDG pictures directory plus `Screenshots` (for example
+`~/Imágenes/Screenshots` on a Spanish system, `~/Pictures/Screenshots`
+otherwise), named `niri-shot-YYYYMMDD-HHMMSS.png`. You can change it with
+`--output-dir` or the `NIRI_SHOT_DIR` variable.
 
 ## Dependencies
 

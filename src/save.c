@@ -112,6 +112,59 @@ static void notify_saved(const char *path) {
     }
 }
 
+/* Resolve the XDG pictures directory, honoring the localized folder name
+ * (e.g. ~/Imágenes on a Spanish system). Falls back to ~/Pictures. */
+static void pictures_directory(char *out, size_t size) {
+    const char *home = getenv("HOME");
+    if (!home)
+        home = "/tmp";
+
+    const char *env = getenv("XDG_PICTURES_DIR");
+    if (env && *env) {
+        snprintf(out, size, "%s", env);
+        return;
+    }
+
+    const char *config = getenv("XDG_CONFIG_HOME");
+    char file[4096];
+    if (config && *config)
+        snprintf(file, sizeof file, "%s/user-dirs.dirs", config);
+    else
+        snprintf(file, sizeof file, "%s/.config/user-dirs.dirs", home);
+
+    FILE *f = fopen(file, "r");
+    if (f) {
+        char line[4096];
+        while (fgets(line, sizeof line, f)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            if (strncmp(p, "XDG_PICTURES_DIR=", 17) != 0)
+                continue;
+            p += 17;
+            char *value = p;
+            size_t len = strlen(value);
+            while (len > 0 && (value[len - 1] == '\n' || value[len - 1] == '\r'))
+                value[--len] = '\0';
+            if (len >= 2 && (value[0] == '"' || value[0] == '\'') &&
+                value[len - 1] == value[0]) {
+                value[len - 1] = '\0';
+                value++;
+            }
+            if (!*value)
+                continue;
+            if (strncmp(value, "$HOME", 5) == 0)
+                snprintf(out, size, "%s%s", home, value + 5);
+            else
+                snprintf(out, size, "%s", value);
+            fclose(f);
+            return;
+        }
+        fclose(f);
+    }
+    snprintf(out, size, "%s/Pictures", home);
+}
+
 static void output_directory(App *app, char *out, size_t size) {
     const char *dir = app->output_dir;
     if (!dir || !*dir)
@@ -120,8 +173,9 @@ static void output_directory(App *app, char *out, size_t size) {
         snprintf(out, size, "%s", dir);
         return;
     }
-    const char *home = getenv("HOME");
-    snprintf(out, size, "%s/Pictures/Screenshots", home ? home : "/tmp");
+    char pictures[4096];
+    pictures_directory(pictures, sizeof pictures);
+    snprintf(out, size, "%s/Screenshots", pictures);
 }
 
 bool save_capture(App *app, bool copy_clipboard, bool notify, char **path_out) {
