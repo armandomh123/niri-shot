@@ -161,24 +161,55 @@ static void draw_tool_icon(cairo_t *cr, Tool tool, double cx, double cy,
         cairo_fill(cr);
         break;
     case TOOL_HIGHLIGHT: {
-        double band = h * 0.55;
-        cairo_rectangle(cr, cx - h, cy + h - band, size, band);
-        cairo_fill(cr);
-        cairo_move_to(cr, cx - h + 2, cy + h - band);
-        cairo_line_to(cr, cx + h - 3, cy - h + 3);
+        const double s = size / 24.0; /* diseño en una rejilla de 24×24 */
+        cairo_save(cr);
+        cairo_translate(cr, cx - 12 * s, cy - 12 * s);
+        cairo_scale(cr, s, s);
+
+        /* Trazo resaltado bajo el rotulador */
+        cairo_set_line_width(cr, 4.2);
+        cairo_move_to(cr, 3.5, 19.5);
+        cairo_line_to(cr, 20.5, 19.5);
         cairo_stroke(cr);
+
+        /* Rotulador en diagonal con la punta hacia el trazo */
+        cairo_translate(cr, 12, 12);
+        cairo_rotate(cr, M_PI / 4);
+        cairo_set_line_width(cr, 2.6);
+        rounded_rect(cr, -3.2, -9, 6.4, 11, 1.6);
+        cairo_stroke(cr);
+        /* Punta */
+        cairo_move_to(cr, -2.6, 2);
+        cairo_line_to(cr, 0, 6.5);
+        cairo_line_to(cr, 2.6, 2);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+
+        cairo_restore(cr);
         break;
     }
     case TOOL_BLUR: {
-        double cell = size / 3.0;
-        for (int gy = 0; gy < 3; gy++)
-            for (int gx = 0; gx < 3; gx++) {
-                if ((gx + gy) % 2)
+        const double s = size / 24.0; /* diseño en una rejilla de 24×24 */
+        cairo_save(cr);
+        cairo_translate(cr, cx - 12 * s, cy - 12 * s);
+        cairo_scale(cr, s, s);
+
+        /* Mosaico de píxeles que se difumina hacia los bordes */
+        const double cell = 4.2;
+        for (int gy = -2; gy <= 2; gy++)
+            for (int gx = -2; gx <= 2; gx++) {
+                double d = sqrt((double)(gx * gx + gy * gy));
+                if (d > 2.5)
                     continue;
-                cairo_rectangle(cr, cx - h + gx * cell + 0.5,
-                                cy - h + gy * cell + 0.5, cell - 1, cell - 1);
+                double a = d < 1.2 ? 1.0 : (d < 2.0 ? 0.62 : 0.32);
+                set_argb(cr, color, a);
+                cairo_rectangle(cr, 12 + gx * cell - cell / 2 + 0.4,
+                                12 + gy * cell - cell / 2 + 0.4,
+                                cell - 0.8, cell - 0.8);
+                cairo_fill(cr);
             }
-        cairo_fill(cr);
+
+        cairo_restore(cr);
         break;
     }
     default:
